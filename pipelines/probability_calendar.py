@@ -162,6 +162,31 @@ FULL_CLOSE = {
     date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6),
     date(2027, 11, 25), date(2027, 12, 24),
 }
+# Names for the full closures above — a closure day still appears in
+# the strip (DON'T LOOK, holiday named), so a holiday never slips
+# past unnoticed when Pierre reads the week.
+HOLIDAY_NAMES = {
+    date(2026, 1, 1): "New Year's Day",
+    date(2026, 1, 19): "Martin Luther King Jr. Day",
+    date(2026, 2, 16): "Presidents Day",
+    date(2026, 4, 3): "Good Friday",
+    date(2026, 5, 25): "Memorial Day",
+    date(2026, 6, 19): "Juneteenth",
+    date(2026, 7, 3): "Independence Day (observed)",
+    date(2026, 9, 7): "Labor Day",
+    date(2026, 11, 26): "Thanksgiving Day",
+    date(2026, 12, 25): "Christmas Day",
+    date(2027, 1, 1): "New Year's Day",
+    date(2027, 1, 18): "Martin Luther King Jr. Day",
+    date(2027, 2, 15): "Presidents Day",
+    date(2027, 3, 26): "Good Friday",
+    date(2027, 5, 31): "Memorial Day",
+    date(2027, 6, 18): "Juneteenth (observed)",
+    date(2027, 7, 5): "Independence Day (observed)",
+    date(2027, 9, 6): "Labor Day",
+    date(2027, 11, 25): "Thanksgiving Day",
+    date(2027, 12, 24): "Christmas Day (observed)",
+}
 # Bond market closed while equities/futures trade: structurally thin sessions.
 BOND_CLOSED_THIN = {
     date(2026, 10, 12): "Columbus Day",
@@ -600,6 +625,23 @@ class ProbabilityCalendar:
                              level="WARNING")
         return False
 
+    def _holiday_block(self, d, today):
+        """A full market closure (holiday). The day still appears in
+        the strip as DON'T LOOK with the holiday named — no session
+        exists to trade, and the named block doubles as the heads-up
+        that a holiday sits in the week."""
+        name = HOLIDAY_NAMES.get(d, "a market holiday")
+        reasons = [f"It's {name} — the market is closed for the "
+                   "holiday, so there's no session and nothing to "
+                   "trade"]
+        return {
+            "date": d.isoformat(),
+            "weekday": d.strftime("%A"),
+            "rating": TIER_DONT_LOOK,
+            "reasons": reasons,
+            "is_today": d == today,
+        }
+
     def _pending_block(self, d, today, markers):
         """A day in a week whose red-folder calendar hasn't landed yet.
         No rating is computed. Earnings markers are date-explicit facts
@@ -865,6 +907,15 @@ class ProbabilityCalendar:
         days = []
         for offset in range(5):
             d = monday + timedelta(days=offset)
+            if d in FULL_CLOSE:
+                # A full market closure still gets a block: DON'T
+                # LOOK with the holiday named, so a holiday never
+                # slips past unnoticed in the strip. Deterministic —
+                # generated fresh each compute, never frozen to
+                # history, and shown even before the week's EC data
+                # lands (the closure doesn't depend on it).
+                days.append(self._holiday_block(d, today))
+                continue
             if not _is_trading_day(d):
                 continue
             if d < today and d.isoformat() in history:
