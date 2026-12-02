@@ -11,6 +11,7 @@ from utils.error_handler import error_handler
 
 _MAX_COT_POSITION = 5_000_000  # upper bound per long/short field; flags CFTC layout changes
 _MAX_MONDAY_RECHECK_ATTEMPTS = 3  # failed Monday re-checks allowed once the cache is confirmed newest
+_LATE_RECHECK_MINUTES = 60  # late-release re-check interval: one CFTC call per hour at most
 # CFTC Public Reporting (Socrata) — Traders in Financial Futures, Futures Only.
 # Same report the legacy financial_lf.htm page renders; codes are the "Consolidated"
 # sections the scrape matched first (S&P 500 Consolidated 13874+, NASDAQ-100 Consolidated 20974+).
@@ -283,6 +284,29 @@ class InstitutionalPipeline:
         except Exception:
             return False
 
+    def _late_release_due(self, existing, now):
+        """Late-release guard: (due, expected_iso). The cached report is older than the
+        expected latest Tuesday as-of date (holiday, shutdown, late Friday, any weekday),
+        so re-check CFTC at most once per _LATE_RECHECK_MINUTES until it lands. Stops by
+        itself: once report_date reaches the expected date, nothing is behind. Caches
+        without a parsed report_date (pre-fix) never trigger it."""
+        try:
+            report_date = existing.get('report_date') if existing else None
+            if not report_date:
+                return False, None
+            _, expected = self._latest_release(now)
+            if report_date >= expected.isoformat():
+                return False, expected.isoformat()
+            last = existing.get('cot_last_check') or existing.get('timestamp', '')
+            if not last:
+                return True, expected.isoformat()
+            last_dt = datetime.fromisoformat(last)
+            if last_dt.tzinfo is None:
+                last_dt = self.timezone.localize(last_dt)
+            return (now - last_dt) >= timedelta(minutes=_LATE_RECHECK_MINUTES), expected.isoformat()
+        except Exception:
+            return False, None
+
     def fetch(self):
         try:
             existing = self._load()
@@ -300,7 +324,13 @@ class InstitutionalPipeline:
                           else f"bounded retry {_attempts + 1}/{_MAX_MONDAY_RECHECK_ATTEMPTS}")
                 pulse_logger.log(f"🔄 Institutional — Monday fetch triggered ({reason}), checking CFTC for latest release")
 
-            if not self.is_friday() and not is_monday_stale and existing:
+            late_due, late_expected = self._late_release_due(existing, now)
+            if late_due:
+                pulse_logger.log(
+                    f"🔄 Institutional — late-release re-check (cached as of {existing.get('report_date')}, "
+                    f"expected {late_expected}), checking CFTC")
+
+            if not self.is_friday() and not is_monday_stale and not late_due and existing:
                 if not existing.get('pillar_score'):
                     nq = existing.get('nq_futures') or {}
                     es = existing.get('es_futures') or {}
@@ -310,6 +340,7 @@ class InstitutionalPipeline:
                 return existing
 
             nq_data, es_data = self.fetch_cot()
+            _late_only = late_due and not self.is_friday() and not is_monday_stale
 
             # If CFTC returned nothing, do not overwrite the permanent file with blank data.
             # Return whatever we had (as stale) so the dashboard keeps showing real positions.
@@ -334,12 +365,28 @@ class InstitutionalPipeline:
                         level="WARNING"
                     )
                     return existing
+                if existing and _late_only:
+                    # Late-release re-check failed: record the attempt (bounds the next one)
+                    # and serve the cache exactly as the normal cache path would.
+                    existing['cot_last_check'] = now.isoformat()
+                    self._save(existing)
+                    pulse_logger.log(f"⚠️ Institutional — late-release re-check: CFTC fetch failed, next re-check in ~{_LATE_RECHECK_MINUTES} min", level="WARNING")
+                    return existing
                 if existing:
                     existing['status'] = 'stale'
                     pulse_logger.log("⚠️ Institutional — CFTC fetch failed, returning existing data as stale", level="WARNING")
                     return existing
                 pulse_logger.log("⚠️ Institutional — CFTC fetch failed, no existing data", level="WARNING")
                 return None
+
+            _got = getattr(self, 'last_report_date', None)
+            if existing and _late_only and _got and _got == existing.get('report_date'):
+                # CFTC still serves the report we already hold: keep the cache and its
+                # original timestamp untouched, record only the check time.
+                existing['cot_last_check'] = now.isoformat()
+                self._save(existing)
+                pulse_logger.log(f"⏳ Institutional — CFTC still on {_got} (expected {late_expected}), next re-check in ~{_LATE_RECHECK_MINUTES} min")
+                return existing
 
             prev_nq_net = None
             prev_es_net = None
@@ -375,8 +422,12 @@ class InstitutionalPipeline:
                 'pillar_score': pillar_score,
                 'update_frequency': 'Weekly (Fridays)',
                 'next_update': 'Next Friday',
-                'status': 'live'
+                'status': 'live',
+                'cot_last_check': now.isoformat()
             }
+            _, _exp = self._latest_release(now)
+            if result['report_date'] and result['report_date'] < _exp.isoformat():
+                pulse_logger.log(f"⏳ Institutional — CFTC returned {result['report_date']}, expected {_exp.isoformat()} (late release); re-checking every ~{_LATE_RECHECK_MINUTES} min until it lands")
             self._save(result)
             pulse_logger.log(f"✓ Institutional COT updated | as of {result['report_date'] or 'unknown'} | NQ: {nq_data['direction'] if nq_data else 'unknown'} | ES: {es_data['direction'] if es_data else 'unknown'} | Score: {pillar_score}")
             return result
