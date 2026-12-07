@@ -372,6 +372,14 @@ def _percentile(sorted_vals, q):
 # for the morning-read flag, a separate rule.
 TRAVEL_LOCK_PCT = 2.0
 
+# A session extreme is only trusted when another bar traded near it.
+# A single bar's high/low sitting this far beyond every other bar is a
+# bad print, not a price the market traded at. 0.25% of the prior close
+# (~68 pts at 27,000): the 2026-12-07 bad low sat 170 pts below the
+# next-lowest bar; a genuine overnight low sits within a few points of
+# the second-lowest (3.5 pts that same night).
+BAD_TICK_GAP_PCT = 0.25
+
 # Chair surname(s) for the misclassification tripwire in
 # _load_speeches(): any cache event naming the Chair that the EC
 # pipeline did NOT classify as a Fed Chair event surfaces as a
@@ -409,12 +417,25 @@ def _travel_from_bars(window, prior_close):
     """Overnight travel components from window bars (18:00 → 09:30 ET)
     measured against the prior close. None when the window is too thin
     to judge. Shared by both travel feeds so each feed is measured with
-    the same ruler."""
+    the same ruler. A session extreme no other bar came near is a bad
+    tick, not a traded price, and is dropped from the range — one bad
+    print can't flip the lock (2026-12-07: a bad low of 26,410 in the
+    09:00 bar read 2.63% and flipped the lock; the true low was
+    26,581, travel 2.00%). A genuine level is traded at by more than
+    one bar, so it is never dropped."""
     if len(window) < 10 or not prior_close:
         return None
-    hi_bar = max(window, key=lambda b: b[2])
-    lo_bar = min(window, key=lambda b: b[3])
-    hi, lo = hi_bar[2], lo_bar[3]
+    gap = prior_close * BAD_TICK_GAP_PCT / 100.0
+    highs = sorted((b[2] for b in window), reverse=True)
+    lows = sorted(b[3] for b in window)
+    hi = highs[0]
+    if len(highs) > 1 and highs[0] - highs[1] > gap:
+        hi = highs[1]
+    lo = lows[0]
+    if len(lows) > 1 and lows[1] - lows[0] > gap:
+        lo = lows[1]
+    hi_bar = next(b for b in window if b[2] == hi)
+    lo_bar = next(b for b in window if b[3] == lo)
     return {
         "travel_pct": (hi - lo) / prior_close * 100,
         "travel_high_pct": (hi / prior_close - 1) * 100,
