@@ -6757,7 +6757,29 @@ CONTEXT: {context}"""
         items = list(items or [])
         prev_fp = self._served_fingerprint(data)
 
-        flags = self.identify_flags(items)
+        # One event, one card. Event-folded articles already do not vote;
+        # they also should not sit beside their anchor as separate cards.
+        # Keep every item in all_items for scoring/audit, but collapse the
+        # display list by event_key. If the anchor is gone, keep the first
+        # folded article so the story does not vanish.
+        anchor_keys = {
+            item.get('event_key') for item in items
+            if isinstance(item, dict) and item.get('event_key')
+            and not item.get('event_folded')
+        }
+        display_items = []
+        displayed_keys = set()
+        for item in items:
+            key = item.get('event_key') if isinstance(item, dict) else None
+            if key and item.get('event_folded') and key in anchor_keys:
+                continue
+            if key and key in displayed_keys:
+                continue
+            if key:
+                displayed_keys.add(key)
+            display_items.append(item)
+
+        flags = self.identify_flags(display_items)
         score = self.calculate_score(items, flags)
         stats = getattr(self, '_last_score_stats', None) or {}
         voting = int(stats.get('voting') or 0)
@@ -6767,16 +6789,16 @@ CONTEXT: {context}"""
         now = datetime.now(tz).isoformat()
 
         data['all_items'] = items
-        data['news_items'] = items[:10]
+        data['news_items'] = display_items[:10]
         data['active_flags'] = flags
-        data['total_items'] = len(items)
+        data['total_items'] = len(display_items)
         data['pillar_score'] = score
         data['last_recomputed'] = now
         data['served_counts'] = {
             'voting': voting,
             'pending_haiku': pending,
             'flags': len(flags),
-            'articles': len(items),
+            'articles': len(display_items),
         }
 
         new_fp = self._served_fingerprint(data)
@@ -6794,7 +6816,7 @@ CONTEXT: {context}"""
             # parse that body; Tier-1 watch keys on GEO KEEP / outcome-divergence).
             pulse_logger.log(
                 f"✓ Geopolitical updated | voting={voting} pending_haiku={pending} "
-                f"flags={len(flags)} articles={len(items)} | Score: {score} | source={source}"
+                f"flags={len(flags)} articles={len(display_items)} | Score: {score} | source={source}"
             )
         return data, changed
 
