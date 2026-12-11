@@ -304,6 +304,18 @@ def get_manual_inputs():
     inputs = manual_input_pipeline.get_inputs()
     return jsonify(inputs)
 
+@app.route('/api/internal/manual_inputs')
+def internal_manual_inputs():
+    """Service-to-service read of THIS service's manual inputs, for the engine
+    service to pull (each Railway service has its own /data volume). Shared-secret
+    header instead of the login session; disabled (401) until PULSE_INTERNAL_TOKEN
+    is set. Local file only, so a service can never pull from itself."""
+    expected = os.environ.get('PULSE_INTERNAL_TOKEN', '')
+    supplied = request.headers.get('X-Pulse-Token', '')
+    if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        return jsonify({'error': 'Unauthorized'}), 401
+    return jsonify(manual_input_pipeline.get_local_inputs())
+
 @app.route('/api/reset_manual_input', methods=['POST'])
 @require_auth
 def reset_manual_input():
