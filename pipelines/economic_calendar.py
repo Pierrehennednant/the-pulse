@@ -195,11 +195,19 @@ class EconomicCalendarPipeline:
         'Federal Funds Rate', 'FOMC Press Conference', 'FOMC Economic Projections'
     )
 
-    # Locked reference value, not a live formula — same pattern as
-    # RATE_SURPRISE_TABLE. Manually updated each SEP cycle (next: the
-    # December 2026 SEP sets the following cycle's baseline). This value is
-    # the June 2026 SEP median for year-end 2026.
-    SEP_BASELINE = 3.8
+    # SEP rate-path rule (candidate, staged not merged): score the PATH
+    # surprise, not the rate decision. The manual 'FOMC Economic
+    # Projections' actual is the NEXT-year year-end median from the new
+    # SEP; SEP_PATH_BASELINE is that same year's median from the PRIOR
+    # SEP. Same-year vs same-year, manually updated each SEP cycle.
+    # December 2026: new SEP next-year (2027) median 4.6 vs September
+    # 2026 SEP 2027 median 4.1 = +50bp = two bearish steps. Symmetric:
+    # a lower next-year median scores bullish by the same steps. This
+    # replaces the old current-year baseline (3.8, June 2026 median),
+    # which would have falsely scored an unchanged 2026 median bearish.
+    SEP_PATH_BASELINE = 4.1
+    SEP_PATH_STEP_SCORE = 0.25  # one 25bp step
+    SEP_PATH_MAX_STEPS = 2
 
     # Inflation metrics — higher = more inflation = bearish for equities
     # Beat/miss logic inverts: miss = less inflation = bullish, beat = more inflation = bearish
@@ -299,8 +307,9 @@ class EconomicCalendarPipeline:
         if title in self.RATE_DECISION_EVENTS:
             return self._rate_decision_implication(title, actual, priced_action)
 
-        # FOMC Economic Projections (SEP dot plot): compared against a LOCKED
-        # baseline median (SEP_BASELINE), never a forecast — same 'N/A'-forecast
+        # FOMC Economic Projections (SEP dot plot): compared against the
+        # LOCKED prior-SEP same-year median (SEP_PATH_BASELINE), never a
+        # forecast — same 'N/A'-forecast
         # reasoning as the rate-decision branch above, must run before the
         # shared value parser.
         if title == 'FOMC Economic Projections':
@@ -415,27 +424,28 @@ class EconomicCalendarPipeline:
         )
 
     def _sep_implication(self, title, actual):
-        """FOMC Economic Projections (SEP dot plot) — median year-end-current-
-        year Fed funds rate only (GDP/unemployment/PCE/other years/longer-run
-        ignored). Compared against SEP_BASELINE, a LOCKED reference value, not
-        a live formula (same reasoning as RATE_SURPRISE_TABLE). Neutral band
-        is ±0.1 around the baseline: dots move in eighths and the published
-        median is one decimal, so this range reflects rounding/one-or-two-vote
+        """FOMC Economic Projections (SEP dot plot) — NEXT-year year-end
+        median only (GDP/unemployment/PCE/current-year/longer-run ignored).
+        Compared same-year vs same-year against SEP_PATH_BASELINE, the
+        prior SEP's median for that same next year. Neutral band is ±0.1
+        around the baseline: dots move in eighths and the published median
+        is one decimal, so this range reflects rounding/one-or-two-vote
         drift, not a real path change."""
         try:
             median = float(str(actual).replace('%', '').strip())
         except (ValueError, TypeError):
             return 'pending', 'unknown', f'{title} — cannot parse median ({actual!r})'
-        delta = round((median - self.SEP_BASELINE) * 10)  # tenths from baseline
+        delta = round((median - self.SEP_PATH_BASELINE) * 10)  # tenths from baseline
         if abs(delta) <= 1:
             return 'inline', 'neutral', (
-                f'{title} — median {median} vs baseline {self.SEP_BASELINE} — '
-                f'within rounding/vote-drift band, no path change'
+                f'{title} — next-year median {median} vs prior SEP same-year '
+                f'{self.SEP_PATH_BASELINE} — within rounding/vote-drift band, no path change'
             )
         market_impact = 'bearish' if delta > 0 else 'bullish'
         tone = 'hawkish' if market_impact == 'bearish' else 'dovish'
         return 'sep_surprise', market_impact, (
-            f'{title} — median {median} vs baseline {self.SEP_BASELINE} — {tone} shift'
+            f'{title} — next-year median {median} vs prior SEP same-year '
+            f'{self.SEP_PATH_BASELINE} — {tone} shift'
         )
 
     def is_speech_event(self, title):
@@ -630,23 +640,23 @@ class EconomicCalendarPipeline:
         return 0.55 if diff < 0 else -0.55
 
     def _sep_score(self, event):
-        """Independently re-derive the SEP score from the event's own actual
-        field — same two-step pattern as _rate_decision_score() above
-        (classification and scoring are two independent re-derivations from
-        raw fields). Locked magnitude bands, not a live formula/z-score — a
-        rounded one-decimal dot-plot median is a discrete released number,
-        not continuous data (same reasoning as RATE_SURPRISE_TABLE and the
-        Preliminary Benchmark Payrolls Revision fix). Higher median (more
-        hikes priced) = bearish; lower = bullish. Capped at ±0.55, same
-        ceiling as every other rate-related signal in this pillar."""
+        """Independently re-derive the SEP path score from the event's own
+        actual field (next-year median) vs SEP_PATH_BASELINE (prior SEP
+        same-year median). 0.25 per 25bp step, capped at 2 steps (±0.50):
+        +50bp = -0.50, +25bp = -0.25, -25bp = +0.25. Higher median (more
+        hikes priced) = bearish; lower = bullish. Symmetric and regime-
+        agnostic — the same rule scores a hiking, cutting, or pausing
+        path, and the rate decision itself stays separately neutral when
+        fully priced."""
         try:
             median = float(str(event.get('actual', '')).replace('%', '').strip())
         except (ValueError, TypeError):
             return 0.0
-        delta = round((median - self.SEP_BASELINE) * 10)  # tenths from baseline
+        delta = round((median - self.SEP_PATH_BASELINE) * 10)  # tenths from baseline
         if abs(delta) <= 1:
             return 0.0
-        magnitude = 0.55 if abs(delta) >= 5 else 0.45
+        steps = min(self.SEP_PATH_MAX_STEPS, max(1, round(abs(delta) / 2.5)))
+        magnitude = steps * self.SEP_PATH_STEP_SCORE
         return -magnitude if delta > 0 else magnitude
 
     def _count_red_folder_days(self, events):
