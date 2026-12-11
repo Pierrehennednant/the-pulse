@@ -177,14 +177,15 @@ class EconomicCalendarPipeline:
         (0, 0):    (0.0,   'neutral'),   # fully priced hold — as expected
     }
 
-    # SEP/dots + press conference tone — a second, separate, capped signal.
+    # Presser-tone override ONLY — a second, separate, capped signal.
     # Never merged into the rate-decision score above (see calculate_score()):
     # it is scored as its own independent line item so it can never dominate
-    # or distort the Action-vs-Priced-Action number. No formula exists for
-    # "how hawkish were the dots vs the priced path" — it's a genuine human
-    # judgment call (reading a dot plot and press conference tone), same
-    # shape as the existing Fed Chair/Presidential speech confidence
-    # mechanism, so it's a manual watcher-entered value clamped to this cap.
+    # or distort the Action-vs-Priced-Action number. The SEP rule now
+    # scores the dots mechanically — entering a dots view here would
+    # double-count the path. This is for the Chair's TONE on the path
+    # only, as a manual watcher-entered value clamped to this cap, and
+    # only when the transcript read (see _official_chair_text) is
+    # unavailable or clearly wrong.
     DOTS_SIGNAL_CAP = 0.55
 
     # FOMC-day events treated as independently appraisable regardless of
@@ -463,11 +464,172 @@ class EconomicCalendarPipeline:
 
     def _classify_speaker(self, title):
         t = title.lower()
+        # A nominee testifying is not the Chair yet — guard first, before
+        # the 'fed chair' substring match below would claim them.
+        if 'nominee' in t:
+            return 'Other'
+        # The FOMC press conference IS the Fed Chair speaking, but its
+        # title never contains 'fed chair' — without this line it scored
+        # as 'Other' (0.25 flat) instead of at the Fed Chair cap
+        # (0.55 x direction x confidence). Keyed on the event, not the
+        # person: only FOMC-day pressers carry this title.
+        if t.startswith('fomc') and 'press conference' in t:
+            return 'Fed Chair'
         if 'fed chairman' in t or 'fed chair' in t:
             return 'Fed Chair'
         if 'president' in t:
             return 'Presidential'
         return 'Other'
+
+    # Official Fed text for Fed Chair events — the presser fix.
+    # Fed Chair events are scored from the Chair's own published words,
+    # not from press coverage: coverage is a paraphrase, often without
+    # the Chair's direct quotes, and no model or prompt can recover his
+    # reasoning from it. One resolver, two sources:
+    #   press conference -> federalreserve.gov PDF FOMCpresconfYYYYMMDD.pdf
+    #   speech / testimony -> the Fed's speeches/testimony index (HTML)
+    PRESSER_TRANSCRIPT_URL = "https://www.federalreserve.gov/mediacenter/files/FOMCpresconf{yyyymmdd}.pdf"
+    FED_SPEECHES_INDEX_URL = "https://www.federalreserve.gov/newsevents/speeches.htm"
+    # Deadline for the official text: next trading day 07:00 ET. The
+    # presser happens after Pierre's morning session and the transcript
+    # usually lands after the 16:00 snapshot, so the first read it can
+    # affect is the NEXT morning's — by then the text has landed. No
+    # provisional coverage score: a scored tag that later flips is a
+    # number made in real time, against the north star.
+    CHAIR_TEXT_MIN_CHARS = 2000
+
+    def _chair_text_deadline(self, event_date):
+        """Next trading day 07:00 ET after event_date ('YYYY-MM-DD')."""
+        try:
+            d = datetime.strptime(event_date, '%Y-%m-%d').date()
+        except (ValueError, TypeError):
+            return None
+        d += timedelta(days=1)
+        while d.weekday() >= 5:  # Sat/Sun -> Monday
+            d += timedelta(days=1)
+        return datetime(d.year, d.month, d.day, 7, 0, tzinfo=self.timezone)
+
+    def _official_chair_text(self, event):
+        """Return (text, url) for a Fed Chair event's official published
+        words, or (None, reason). Presser: the Fed's own PDF. Other
+        Fed Chair speeches/testimony: the Fed's speeches index (HTML).
+        Rejects short/empty text (a scanned or empty PDF) as unparseable."""
+        title = event.get('title', '')
+        event_date = event.get('event_date', '')
+        if title.lower().startswith('fomc') and 'press conference' in title.lower():
+            yyyymmdd = (event_date or '').replace('-', '')
+            if len(yyyymmdd) != 8:
+                return None, 'no event_date for presser'
+            url = self.PRESSER_TRANSCRIPT_URL.format(yyyymmdd=yyyymmdd)
+            try:
+                resp = fetch_with_retry(url, headers=self.headers, timeout=20)
+                if resp.status_code != 200:
+                    return None, f'transcript HTTP {resp.status_code}'
+                try:
+                    from pypdf import PdfReader
+                except ImportError:
+                    return None, 'pypdf unavailable'
+                import io
+                reader = PdfReader(io.BytesIO(resp.content))
+                text = '\n'.join((page.extract_text() or '') for page in reader.pages)
+                if len(text.strip()) < self.CHAIR_TEXT_MIN_CHARS:
+                    return None, 'transcript unparseable (too short)'
+                return text, url
+            except Exception as e:
+                return None, f'transcript fetch failed: {e}'
+        # Speech / testimony: find the Chair's item on the Fed's index.
+        try:
+            resp = fetch_with_retry(self.FED_SPEECHES_INDEX_URL, headers=self.headers, timeout=20)
+            if resp.status_code != 200:
+                return None, f'speeches index HTTP {resp.status_code}'
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(resp.content, 'html.parser')
+            date_part = (event_date or '')[5:].replace('-', '/')  # MM/DD
+            for a in soup.find_all('a', href=True):
+                link_text = (a.get_text() or '').strip()
+                if not link_text:
+                    continue
+                if 'chair' not in link_text.lower() and 'warsh' not in link_text.lower() and 'powell' not in link_text.lower():
+                    continue
+                href = a['href']
+                full = href if href.startswith('http') else 'https://www.federalreserve.gov' + href
+                try:
+                    page = fetch_with_retry(full, headers=self.headers, timeout=20)
+                    if page.status_code != 200:
+                        continue
+                    page_soup = BeautifulSoup(page.content, 'html.parser')
+                    text = page_soup.get_text('\n')
+                    if len(text.strip()) >= self.CHAIR_TEXT_MIN_CHARS:
+                        return text, full
+                except Exception:
+                    continue
+            return None, 'no official text found on Fed speeches index'
+        except Exception as e:
+            return None, f'speeches index fetch failed: {e}'
+
+    def _haiku_chair_path(self, event_title, transcript, decision='', sep_context=''):
+        """Judge the Chair's stance on the FUTURE rate path, RELATIVE to
+        the committee's published projections — from his own words only.
+        Returns (label, confidence, quote); label in
+        bearish/bullish/no_signal. Mechanical post-checks: the quote must
+        appear verbatim in the transcript, else no_signal; confidence
+        clamped to 0.5-1.0. The SEP rule scores the dots; this scores
+        only the Chair's deviation from them."""
+        try:
+            client = anthropic.Anthropic()
+            prompt = (
+                "You read the official transcript of a Federal Reserve Chair's remarks.\n"
+                "You judge ONE thing: the Chair's stance on the FUTURE path of the federal funds rate, "
+                "RELATIVE to the committee's published projections (given below).\n\n"
+                f"Context (facts, not to be re-scored):\n"
+                f"- Decision announced today: {decision or 'not given'}. EC scores this separately. Ignore it.\n"
+                f"- SEP median path: {sep_context or 'not given'}. Already scored. Ignore it as a fact.\n\n"
+                "Read ONLY lines spoken by the Chair (lines labelled 'CHAIR' or 'CHAIRMAN'). "
+                "Reporters' questions are context, never evidence.\n\n"
+                "Return exactly one label:\n"
+                "- bearish: the Chair signals MORE or FASTER tightening than the projections imply, or adds resolve beyond them "
+                "(e.g. 'prepared to do more', rules out cuts, calls the path a floor, not a ceiling).\n"
+                "- bullish: the Chair signals LESS tightening, or easing sooner, than the projections imply, or distances himself from them "
+                "(e.g. 'the dots are not a plan', 'could pause', 'tightening may be done').\n"
+                "- no_signal: the Chair only restates the projections or today's decision, gives no path guidance, says it's "
+                "data-dependent without a lean, or contradicts himself across answers.\n\n"
+                "Rules:\n"
+                "- Growth, labour or inflation commentary counts ONLY if the Chair ties it to the rate path in the same answer. "
+                "'The economy is strong' is NOT bullish or bearish on its own.\n"
+                "- Conditional statements ('if inflation persists, we would...') count only if the Chair says the condition is currently being met.\n"
+                "- If the opening statement and the Q&A disagree, use the Q&A answers given most directly to path questions. "
+                "If they still conflict, return no_signal.\n\n"
+                "Output JSON only: {\"label\": \"...\", \"confidence\": 0.5-1.0, "
+                "\"quote\": \"<verbatim Chair sentence, max 40 words>\"}. "
+                "The quote MUST appear verbatim in the transcript; otherwise output no_signal."
+            )
+            response = client.messages.create(
+                model='claude-haiku-5-5',
+                max_tokens=400,
+                messages=[{'role': 'user', 'content': prompt + '\n\nTRANSCRIPT:\n' + transcript[:60000]}]
+            )
+            text = ''.join(
+                getattr(b, 'text', '') or '' for b in (getattr(response, 'content', None) or [])
+                if getattr(b, 'type', None) == 'text'
+            )
+            import json as _json
+            parsed = _json.loads(text.strip())
+            label = str(parsed.get('label', 'no_signal')).strip().lower()
+            if label not in ('bearish', 'bullish', 'no_signal'):
+                return 'no_signal', 0.5, ''
+            try:
+                conf = float(parsed.get('confidence', 0.5))
+            except (ValueError, TypeError):
+                conf = 0.5
+            conf = max(0.5, min(1.0, conf))
+            quote = str(parsed.get('quote', '')).strip()
+            if quote and quote not in transcript:
+                pulse_logger.log("🎙️ Chair-path quote not verbatim in transcript — no_signal", level="WARNING")
+                return 'no_signal', 0.5, ''
+            return label, conf, quote
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Chair-path classification failed for {event_title}: {e} — no_signal", level="WARNING")
+            return 'no_signal', 0.5, ''
 
     def auto_detect_speech_sentiment(self, event_title, speaker_type='Other'):
         """Query TheNewsAPI after speech starts, return (label, confidence, tier) tuple.
@@ -953,19 +1115,65 @@ class EconomicCalendarPipeline:
                             if (t, event_row.get('event_date', '')) in self._speech_no_signal_seen:
                                 existing = True  # already checked: no signal, don't re-run
                             if not existing:
-                                pulse_logger.log(f"🎙️ Auto-detecting speech sentiment for: {event_row['title']}")
                                 speaker_type_local = event_row.get('speaker_type', 'Other')
-                                sentiment, conf, tier = self.auto_detect_speech_sentiment(
-                                    event_row['title'], speaker_type=speaker_type_local
-                                )
-                                if sentiment == 'no_signal':
-                                    self._speech_no_signal_seen.add((t, event_row.get('event_date', '')))
-                                    pulse_logger.log(f"🎙️ No rate-policy signal for: {event_row['title']} — not tagged, judged by Geo")
-                                elif sentiment:
-                                    manual_input_pipeline.save_actual(event_row['title'], sentiment, None, event_date=event_row.get('event_date', ''), confidence=conf)
-                                    pulse_logger.log(f"✅ Auto-tagged {event_row['title']} as {sentiment} (confidence: {conf:.2f})")
-                                    if speaker_type_local == 'Presidential' and tier:
-                                        event_row['speech_tier'] = tier
+                                if speaker_type_local == 'Fed Chair':
+                                    # Fed Chair events are scored from the
+                                    # Chair's own published words, never from
+                                    # press coverage. Try the official text
+                                    # each cycle from +30 min until the
+                                    # deadline (next trading day 07:00 ET);
+                                    # until it lands the board shows awaiting
+                                    # and the event is UNSCORED — no
+                                    # provisional coverage tag, so no number
+                                    # Pierre has seen can later flip.
+                                    deadline = self._chair_text_deadline(event_row.get('event_date', ''))
+                                    if deadline is not None and datetime.now(self.timezone) > deadline:
+                                        self._speech_no_signal_seen.add((t, event_row.get('event_date', '')))
+                                        pulse_logger.log(f"🎙️ Official text unavailable by deadline for: {event_row['title']} — not tagged")
+                                    else:
+                                        event_row['reason'] = (
+                                            f"{event_row['title']} — Fed Chair remarks: awaiting official text. "
+                                            "Scored from the Chair's own published words when they land."
+                                        )
+                                        text, src = self._official_chair_text(event_row)
+                                        if text is None:
+                                            pulse_logger.log(f"🎙️ Awaiting official text for: {event_row['title']} ({src})")
+                                        else:
+                                            # SEP context (already scored, never
+                                            # re-scored): the projections event's
+                                            # actual, best effort from the cache.
+                                            sep_ctx = ''
+                                            try:
+                                                _cached = cache.load('economic_calendar') or {}
+                                                for _ev in ((_cached.get('data') or {}).get('events') or []):
+                                                    if _ev.get('title') == 'FOMC Economic Projections' and _ev.get('actual') not in (None, '', 'Pending', 'N/A'):
+                                                        sep_ctx = f"next-year median {_ev.get('actual')}%"
+                                                        break
+                                            except Exception:
+                                                sep_ctx = ''
+                                            label, conf, quote = self._haiku_chair_path(
+                                                event_row['title'], text, sep_context=sep_ctx)
+                                            if label == 'no_signal':
+                                                self._speech_no_signal_seen.add((t, event_row.get('event_date', '')))
+                                                pulse_logger.log(f"🎙️ Chair's words add nothing beyond the dots for: {event_row['title']} — not tagged")
+                                            else:
+                                                manual_input_pipeline.save_actual(event_row['title'], label, None, event_date=event_row.get('event_date', ''), confidence=conf)
+                                                pulse_logger.log(
+                                                    f"✅ Chair-path tag {event_row['title']}: {label} (confidence: {conf:.2f}) | "
+                                                    f"source: {src} | quote: {quote[:120]}")
+                                else:
+                                    pulse_logger.log(f"🎙️ Auto-detecting speech sentiment for: {event_row['title']}")
+                                    sentiment, conf, tier = self.auto_detect_speech_sentiment(
+                                        event_row['title'], speaker_type=speaker_type_local
+                                    )
+                                    if sentiment == 'no_signal':
+                                        self._speech_no_signal_seen.add((t, event_row.get('event_date', '')))
+                                        pulse_logger.log(f"🎙️ No rate-policy signal for: {event_row['title']} — not tagged, judged by Geo")
+                                    elif sentiment:
+                                        manual_input_pipeline.save_actual(event_row['title'], sentiment, None, event_date=event_row.get('event_date', ''), confidence=conf)
+                                        pulse_logger.log(f"✅ Auto-tagged {event_row['title']} as {sentiment} (confidence: {conf:.2f})")
+                                        if speaker_type_local == 'Presidential' and tier:
+                                            event_row['speech_tier'] = tier
                     except Exception as e:
                         pulse_logger.log(f"⚠️ Speech trigger check failed: {e}", level="WARNING")
 
