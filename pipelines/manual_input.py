@@ -1,6 +1,9 @@
 import json
+import os
+import time
 from datetime import datetime
 import pytz
+import requests
 from config import TIMEZONE
 from utils.file_lock import atomic_write_json
 from utils.retry import fetch_with_retry
@@ -14,6 +17,12 @@ class ManualInputPipeline:
         self.cache_key = "manual_inputs"
         self.permanent_file = "/data/permanent_manual_inputs.json"
         self.headers = {'User-Agent': 'Mozilla/5.0'}
+        # Engine-side pull state (see _pull_remote). Each Railway service has
+        # its own /data volume, so entries saved on the dashboard (web) service
+        # never reach the engine's file. The engine pulls them instead.
+        self._remote_cache = None
+        self._remote_checked_at = 0.0
+        self._REMOTE_TTL = 30  # seconds between pulls, success or failure
 
     @staticmethod
     def make_key(title, event_date=''):
@@ -71,13 +80,65 @@ class ManualInputPipeline:
             error_handler.handle(e, "Story Context Fetcher")
             return None
 
-    def get_inputs(self):
+    def _load_local(self):
+        """Return (inputs, error). Local file only."""
         try:
             with open(self.permanent_file, 'r') as f:
-                return json.load(f)
+                return json.load(f), None
         except Exception as e:
-            pulse_logger.log(f"⚠️ Failed to load manual inputs file: {e}", level="WARNING")
-            return {}
+            return {}, e
+
+    def get_local_inputs(self):
+        """This service's own file, no remote pull. Served by the internal
+        route so the web service never pulls from itself."""
+        return self._load_local()[0]
+
+    def _pull_remote(self):
+        """Pull the dashboard service's manual inputs over HTTP.
+
+        Active only when MANUAL_INPUTS_SOURCE_URL and PULSE_INTERNAL_TOKEN are
+        both set (engine service). Unset anywhere else, so behaviour is
+        unchanged until both are configured. Returns the remote dict, the last
+        good copy if this pull fails, or None if nothing has ever been pulled.
+        """
+        base = os.environ.get('MANUAL_INPUTS_SOURCE_URL', '').strip().rstrip('/')
+        token = os.environ.get('PULSE_INTERNAL_TOKEN', '')
+        if not base or not token:
+            return None
+        now = time.time()
+        if now - self._remote_checked_at < self._REMOTE_TTL:
+            return self._remote_cache
+        self._remote_checked_at = now
+        try:
+            resp = requests.get(
+                f"{base}/api/internal/manual_inputs",
+                headers={'X-Pulse-Token': token},
+                timeout=5,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("manual inputs response is not an object")
+            if data != self._remote_cache:
+                pulse_logger.log(f"📥 Manual inputs pulled from dashboard service | {len(data)} entries")
+            self._remote_cache = data
+        except Exception as e:
+            held = 'holding last good copy' if self._remote_cache is not None else 'no copy yet'
+            pulse_logger.log(f"⚠️ Manual inputs pull failed ({held}): {type(e).__name__}", level="WARNING")
+        return self._remote_cache
+
+    def get_inputs(self):
+        local, local_err = self._load_local()
+        remote = self._pull_remote()
+        if remote is None:
+            if local_err is not None:
+                pulse_logger.log(f"⚠️ Failed to load manual inputs file: {local_err}", level="WARNING")
+            return local
+        # Dashboard entries win on the same key; engine-local entries
+        # (auto-detected speech tags) are kept alongside them.
+        merged = dict(local)
+        merged.update(remote)
+        return merged
 
     def clear_old_inputs(self):
         try:

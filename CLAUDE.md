@@ -312,6 +312,8 @@ Haiku assigns tier, direction, confidence, and reasoning for every geo article a
 
 `FRED_API_KEY`, `ANTHROPIC_API_KEY`, `THENEWS_API_KEY`, `DASHBOARD_PASSWORD`, `SECRET_KEY`
 
+Manual-input sync between the two Railway services (each has its own `/data`): `PULSE_INTERNAL_TOKEN` on BOTH services (same value); `MANUAL_INPUTS_SOURCE_URL` on the engine service only (the dashboard's base URL). Unset = no pull, behaviour unchanged.
+
 ## Key Data Files
 
 | File | Purpose | Retention |
