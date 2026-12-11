@@ -1756,6 +1756,10 @@ class GeopoliticalPipeline:
         # same event as an earlier card — it rides that card's clock and is
         # never a separate vote in calculate_score().
         'event_folded': 'event_folded',
+        # Replace-vs-drop stamp (see _geo_campaign_apply_fresh): True when
+        # this article advanced its campaign record — a seed first_print or
+        # a NEW FACT. Display uses it; scoring never reads it.
+        'geo_advanced': 'geo_advanced',
         # Which event it folded into — lets the self-fold invariant
         # (_clear_self_folds()) check scored items and pins, not just the cache.
         'event_key': 'event_key',
@@ -5230,6 +5234,12 @@ CONTEXT: {context}"""
                     records, art.get('headline', ''), art.get('description', ''),
                     r.get('kind'), r.get('tier'), source, reaction_only=bool(r.get('reaction_only')))
                 r['kind'] = kind
+                # Stamp the new-data decision at ingestion: a seed first_print
+                # or a campaign NEW FACT advanced the record. Display keys on
+                # this stamp, never on list order or the folded flag alone.
+                if logline and (logline.startswith('GEO CAMPAIGN SEED')
+                                or logline.startswith('GEO CAMPAIGN NEW FACT')):
+                    r['geo_advanced'] = True
                 if logline and logline.startswith('GEO CAMPAIGN TALK FORCE FOLLOW_UP'):
                     # Transient marker (not in the cache whitelist): tells
                     # _event_decide()'s STRIKE CLOCK not to undo the talk force.
@@ -5948,7 +5958,7 @@ CONTEXT: {context}"""
                                 }
                                 for f in ('event_rule', 'pre_rule_kind', 'pre_rule_tier',
                                           'event_folded', 'event_key', 'clock_anchor', 'clock_hours', 'hard_keep', 'hard_keep_override', 'drop_reason',
-                                          't1_reject_recheck'):
+                                          't1_reject_recheck', 'geo_advanced'):
                                     if f in r:
                                         new_class[f] = r[f]
 
@@ -6555,7 +6565,7 @@ CONTEXT: {context}"""
                         }
                         for f in ('event_rule', 'pre_rule_kind', 'pre_rule_tier',
                                   'event_folded', 'event_key', 'clock_anchor', 'clock_hours', 'hard_keep', 'hard_keep_override', 'drop_reason',
-                                          't1_reject_recheck'):
+                                          't1_reject_recheck', 'geo_advanced'):
                             if f in r:
                                 gc[headline][f] = r[f]
                         if not gc[headline]['relevant'] or (gc[headline].get('confidence') or 0) < 0.75:
@@ -6757,26 +6767,84 @@ CONTEXT: {context}"""
         items = list(items or [])
         prev_fp = self._served_fingerprint(data)
 
+        # Scoring input is UNCHANGED from main: flags from the FULL list.
+        # (Verified: calculate_score() never reads its flags argument —
+        # it re-derives tier/flag priority per item — so the staged
+        # display-flags change could not have moved the score, but keeping
+        # the main call exact removes the question entirely.)
         flags = self.identify_flags(items)
         score = self.calculate_score(items, flags)
         stats = getattr(self, '_last_score_stats', None) or {}
         voting = int(stats.get('voting') or 0)
         pending = int(stats.get('pending_haiku') or 0)
 
+        # Replace, don't duplicate — display only, scoring untouched.
+        # One card per event_key. The card shows the newest article that
+        # ADVANCED the event (geo_advanced stamp from the campaign layer:
+        # seed first_print or a NEW FACT). A folded article with no stamp
+        # is a recap/rewording and is never shown. Vote, tier, clock and
+        # pin stay with the anchor event record: a replacement copies the
+        # anchor and swaps headline/description/source/timestamp/date/link
+        # only, never mutating a scored item. A non-folded item always
+        # gets its own card, so a Hormuz-style upgrade that keeps the same
+        # event_key can never hide a voting item behind another card.
+        # Unkeyed items show as their own cards, as on main.
+        # Two passes because items arrive newest-first: a folded article
+        # carrying new data can be NEWER than its anchor, so anchors must
+        # be placed before any replacement is judged. First advanced
+        # article in list order is the newest, and it wins. Board order
+        # is first appearance, as on main.
+        display_items = []
+        cards_by_key = {}  # event_key -> index into display_items
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = item.get('event_key')
+            if key and item.get('event_folded'):
+                continue
+            if key:
+                cards_by_key[key] = len(display_items)
+            display_items.append(item)
+        for item in items:
+            if not isinstance(item, dict) or not item.get('event_folded'):
+                continue
+            key = item.get('event_key')
+            if not key or not item.get('geo_advanced'):
+                continue
+            if key not in cards_by_key:
+                # Anchor gone: show the newest advanced folded article so
+                # the story does not vanish; a recap alone never revives it.
+                cards_by_key[key] = len(display_items)
+                display_items.append(item)
+                continue
+            card = display_items[cards_by_key[key]]
+            if card.get('updated_from_event_article'):
+                continue
+            replacement = dict(card)
+            for f in ('headline', 'description', 'source', 'timestamp',
+                      'date', 'link'):
+                if f in item:
+                    replacement[f] = item[f]
+            replacement['updated_from_event_article'] = True
+            display_items[cards_by_key[key]] = replacement
+
+        display_flags = self.identify_flags(display_items)
+
         tz = getattr(self, 'timezone', None) or pytz.timezone(TIMEZONE)
         now = datetime.now(tz).isoformat()
 
         data['all_items'] = items
-        data['news_items'] = items[:10]
-        data['active_flags'] = flags
+        data['news_items'] = display_items[:10]
+        data['active_flags'] = display_flags
         data['total_items'] = len(items)
         data['pillar_score'] = score
         data['last_recomputed'] = now
         data['served_counts'] = {
             'voting': voting,
             'pending_haiku': pending,
-            'flags': len(flags),
+            'flags': len(display_flags),
             'articles': len(items),
+            'cards': len(display_items),
         }
 
         new_fp = self._served_fingerprint(data)
@@ -6794,7 +6862,7 @@ CONTEXT: {context}"""
             # parse that body; Tier-1 watch keys on GEO KEEP / outcome-divergence).
             pulse_logger.log(
                 f"✓ Geopolitical updated | voting={voting} pending_haiku={pending} "
-                f"flags={len(flags)} articles={len(items)} | Score: {score} | source={source}"
+                f"flags={len(display_flags)} articles={len(items)} cards={len(display_items)} | Score: {score} | source={source}"
             )
         return data, changed
 
