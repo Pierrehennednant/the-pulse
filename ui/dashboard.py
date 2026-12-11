@@ -244,6 +244,7 @@ def manual_input():
                 ec_cached = _cache.load('economic_calendar')
                 if ec_cached:
                     ec_data = ec_cached['data']
+                    matched_event = None
                     for event in ec_data.get('events', []):
                         if event.get('title') == event_title and (not event_date or event.get('event_date', '') == event_date):
                             result, market_impact, reason = economic_calendar_pipeline.get_market_implication(
@@ -256,14 +257,34 @@ def manual_input():
                             event['market_impact'] = market_impact
                             event['reason'] = reason
                             event['confidence'] = confidence
+                            # Re-derive the speaker from the CURRENT code, not
+                            # the row's fetch-time value: a row built before a
+                            # speaker fix shipped still carries the old
+                            # classification ('Other'), and calculate_score
+                            # reads speaker_type off the cached row. Without
+                            # this, a manual save scores under the old cap
+                            # until the next full fetch rebuilds the row —
+                            # which is exactly the wait-until-4-PM gap this
+                            # change closes. General: applies to every manual
+                            # entry, not just pressers.
+                            event['speaker_type'] = economic_calendar_pipeline._classify_speaker(event_title)
                             if event_title in economic_calendar_pipeline.RATE_DECISION_EVENTS:
                                 event['priced_action'] = priced_action
                                 event['dots_signal'] = dots_signal
                             if story_url:
                                 event['story_url'] = story_url
+                            matched_event = event
                             break
                     ec_data['pillar_score'] = economic_calendar_pipeline.calculate_score(ec_data['events'])
                     _cache.save('economic_calendar', ec_data)
+                    # Score to the logs, not the card: the entry's effect is
+                    # verifiable immediately, without a dashboard change.
+                    if matched_event is not None:
+                        pulse_logger.log(
+                            f"📝 manual_input score | {event_title} | {event_date} | "
+                            f"evt_score={matched_event.get('evt_score')} | "
+                            f"pillar_score={ec_data['pillar_score']}"
+                        )
             except Exception as cache_err:
                 pulse_logger.log(f"⚠️ manual_input cache update failed: {cache_err}", level="WARNING")
             try:
@@ -333,9 +354,17 @@ def reset_manual_input():
                         event.pop('story_context', None)
                         event.pop('evt_score', None)
                         event.pop('confidence', None)
+                        # Keep the row's speaker classification current, same
+                        # reason as the save path: the next entry must score
+                        # under the current code, not the row's fetch-time value.
+                        event['speaker_type'] = economic_calendar_pipeline._classify_speaker(event_title)
                         break
                 ec_data['pillar_score'] = economic_calendar_pipeline.calculate_score(ec_data['events'])
                 _cache.save('economic_calendar', ec_data)
+                pulse_logger.log(
+                    f"📝 reset_manual_input | {event_title} | {event_date} | "
+                    f"pillar_score={ec_data['pillar_score']}"
+                )
         except Exception as cache_err:
             pulse_logger.log(f"⚠️ reset_manual_input cache update failed: {cache_err}", level="WARNING")
         try:
