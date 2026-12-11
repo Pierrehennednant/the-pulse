@@ -1784,26 +1784,124 @@ class GeopoliticalPipeline:
     # RATE-DECISION RECAP RULE in the classification prompt), already
     # resolved onto item['kind'] by the time calculate_score() runs. Fold
     # triggers only when the matcher AND Haiku's kind agree.
-    FOMC_FOLD_EVENT_TITLES = (
-        'Federal Funds Rate', 'FOMC Statement', 'FOMC Press Conference', 'FOMC Economic Projections',
-    )
-    # "SEP" deliberately excluded as a bare token — \bsep\b also matches the
-    # "Sep 18" date-abbreviation style common in headlines/timestamps, which
-    # would false-positive the event-type match on unrelated September news.
-    # "economic projections" below covers the legitimate case without that
-    # collision. No person's name appears in this list or the one below —
+    # One story, one owner — GENERAL, not FOMC-only (Opus audit rev. 2).
+    # Any scheduled EC event EC actually scores can be the story Geo is
+    # retelling: a CPI preview, a payrolls recap, a GDP reaction, an FOMC
+    # decision. The fold anchors on (EC event title, date, class) from
+    # EC's own calendar. Anchors are NARROW on purpose (V1):
+    #   USD rows only (the EC cache is USD by construction — fetch() drops
+    #   non-USD rows before they are cached), not in SCORING_EXCLUSIONS,
+    #   and a scored type: a POLARITY title, the rate-decision family,
+    #   SEP, the FOMC press conference, or a Fed Chair speech EC tagged
+    #   bullish/bearish. Speeches EC never tagged, weekly claims rows EC
+    #   doesn't score, and non-USD releases never anchor.
+    # "SEP" is deliberately excluded as a bare token — \bsep\b also matches
+    # the "Sep 18" date-abbreviation style common in headlines/timestamps,
+    # which would false-positive the event-type match on unrelated September
+    # news. "economic projections" below covers the legitimate case without
+    # that collision. No person's name appears in any phrase list —
     # a name is never sufficient on its own to trigger a fold.
-    FOMC_FOLD_PRIMARY_PHRASES = (
-        'fomc', 'fomc meeting', 'press conference', 'economic projections',
-        'federal funds', 'rate decision',
+    EC_FOLD_WINDOW_DATA = (-4, +1)   # calendar days around scheduled data
+    EC_FOLD_WINDOW_FOMC = (-7, +2)   # FOMC family + SEP
+    EC_FOLD_WINDOW_SPEECH = (0, +1)  # a tagged Fed Chair speech
+    # Acronyms allowed as phrases — whitelist only, not every all-caps
+    # token: bare 'PMI' would match China/S&P PMI stories.
+    EC_FOLD_ACRONYMS = frozenset({'CPI', 'PPI', 'PCE', 'GDP', 'FOMC', 'JOLTS', 'ISM', 'ADP'})
+    # Headline paraphrases for the releases headlines actually use.
+    # The FOMC family is NOT in this table: it is matched only by the
+    # Fed-qualifier + rate-term rule below, because bare 'press
+    # conference' / 'rate decision' / 'rate hike' match any government
+    # or any central bank.
+    EC_FOLD_TITLE_ALIASES = {
+        'non-farm employment change': ('nonfarm payrolls', 'non-farm payrolls',
+                                       'payrolls', 'jobs report'),
+        'adp non-farm employment change': ('adp payrolls', 'adp jobs report'),
+        'average hourly earnings': ('average hourly earnings', 'hourly earnings'),
+        'consumer price index': ('consumer price', 'consumer prices'),
+        'producer price index': ('producer price', 'producer prices'),
+        'personal consumption': ('personal consumption',),
+        'gross domestic product': ('gross domestic product',),
+        'retail sales': ('retail sales',),
+        'unemployment rate': ('unemployment rate', 'jobless rate'),
+        'unemployment claims': ('jobless claims', 'initial claims'),
+        'trade balance': ('trade deficit', 'trade gap'),
+        'durable goods orders': ('durable goods',),
+        'core pce price index': ('core pce', 'pce'),
+        'jolts job openings': ('job openings',),
+        'existing home sales': ('home sales',),
+        'new home sales': ('home sales',),
+        'ism manufacturing pmi': ('ism manufacturing', 'manufacturing pmi'),
+        'ism services pmi': ('ism services', 'services pmi'),
+    }
+    # FOMC-family match: the HEADLINE must carry a Fed qualifier AND a
+    # rate term. Chair surnames are the two most recent chairs; when the
+    # chair changes, this list changes with it — it is a name, not a rule.
+    EC_FOLD_FED_QUALIFIER_RE = re.compile(r'\b(fed|federal reserve|fomc|powell|warsh)\b')
+    EC_FOLD_RATE_TERM_RE = re.compile(
+        r'\b(rates?|hikes?|cuts?|raises?|lowers?|holds?|dot plot|dots|'
+        r'projections|press conference|decision)\b')
+    # A concrete new action — political or geopolitical — keeps an article
+    # in Geo, whatever EC event it sits next to. Headline only, word
+    # boundaries, verb forms (not nouns: no bare 'directive',
+    # 'nomination', 'remove'). 'under fire' does not match (no verb).
+    EC_FOLD_ACTION_PATTERNS = (
+        r'\b(fires?|fired|ousts?|ousted|dismiss(es|ed)|resigns?|resigned|resignation)\b',
+        r'\bimpeach\w*\b',
+        r'\bnominates?|nominated\b',
+        r'\bexecutive order\b',
+        r'\bsigns?\b.*\b(bill|law)\b',
+        r'\bpasses?\b.*\b(bill|legislation)\b',
+        r'\blegislation\b',
+        r'\bsubpoena\w*\b',
+        r'\btariffs?\b',
+        r'\bsanctions?\b',
+        r'\bembargo\b',
+        r'\bblockade\b',
+        r'\b(strikes?|struck|attacks?|attacked|seizes?|seized|invades?|invasion|missiles?|ceasefire)\b',
     )
-    # "this week's hike" / "this week's rate increase" per spec, matched as
-    # two independent tokens (this week + a rate-move word) rather than one
-    # exact contiguous phrase — real headlines vary the wording in between
-    # ("this week's 25 bp hike", "this week's rate increase to 4.5%").
-    FOMC_FOLD_WEEK_PHRASE = 'this week'
-    FOMC_FOLD_WEEK_ACTION_WORDS = ('hike', 'rate increase', 'rate hike', 'rate cut')
-    FOMC_FOLD_WINDOW_DAYS = 10
+
+    @staticmethod
+    def _ec_fold_title_phrases(title):
+        """Phrases that identify a scheduled EC event in article text:
+        the normalized title (suffixes like m/m, y/y, q/q stripped —
+        dropped when it is a single generic word), any whitelisted
+        acronym in it, and the alias list for that title."""
+        t = (title or '').lower()
+        for suf in (' m/m', ' y/y', ' q/q'):
+            t = t.replace(suf, '')
+        t = t.strip()
+        phrases = set()
+        if t and len(t.split()) > 1:
+            phrases.add(t)
+        for token in (title or '').replace('/', ' ').split():
+            if token.upper() in GeopoliticalPipeline.EC_FOLD_ACRONYMS:
+                phrases.add(token.lower())
+        for key, aliases in GeopoliticalPipeline.EC_FOLD_TITLE_ALIASES.items():
+            if t == key or t.startswith(key) or key in t:
+                phrases.update(aliases)
+        return phrases
+
+    @staticmethod
+    def _ec_fold_fomc_match(headline):
+        """FOMC-family match: a Fed qualifier AND a rate term in the
+        headline. Bare 'press conference' or 'rate hike' alone never
+        matches — any government holds press conferences, any central
+        bank hikes."""
+        h = (headline or '').lower()
+        return bool(GeopoliticalPipeline.EC_FOLD_FED_QUALIFIER_RE.search(h)
+                    and GeopoliticalPipeline.EC_FOLD_RATE_TERM_RE.search(h))
+
+    @staticmethod
+    def _ec_fold_action(headline, item=None):
+        """True when the headline reports a concrete new action (political
+        or geopolitical) — such an article stays Geo's. Also honours a
+        Haiku new_action judgment when present (736466b9, staged); an
+        absent field falls back to keywords and can never silence
+        anything on its own."""
+        if item is not None and item.get('new_action') is True:
+            return True
+        h = (headline or '').lower()
+        return any(re.search(pat, h) for pat in GeopoliticalPipeline.EC_FOLD_ACTION_PATTERNS)
 
     # Max articles per classify_relevance_batch() call before chunking
     # (see _classify_relevance_batch_chunked() below). Confirmed live,
@@ -1819,15 +1917,50 @@ class GeopoliticalPipeline:
     # here, so conservative headroom over precision.
     HAIKU_CLASSIFY_CHUNK_SIZE = 10
 
-    def _load_ec_fomc_anchors(self):
-        """Dated EC calendar rows (this week's FOMC-day events) that already
-        have a confirmed actual — the "EC already owns this event" anchor
-        set _check_ec_fold() checks new Geo articles against. Read directly
-        from the EC pillar's own persisted cache (same low-coupling pattern
+    # Scored EC titles, read from the EC pipeline itself so the fold never
+    # drifts from what EC actually scores. Fallback is a local copy of the
+    # POLARITY keys (base 35774cbd) if the import fails.
+    EC_FOLD_POLARITY_FALLBACK = frozenset({
+        'Non-Farm Employment Change', 'ADP Non-Farm Employment Change',
+        'Unemployment Rate', 'Average Hourly Earnings m/m',
+        'Core CPI m/m', 'CPI m/m', 'CPI y/y', 'Core CPI y/y',
+        'Core PPI m/m', 'PPI m/m', 'PPI y/y', 'Core PPI y/y',
+        'Core PCE m/m', 'PCE Price Index m/m', 'Core PCE Price Index m/m',
+        'GDP q/q', 'Advance GDP q/q', 'Preliminary GDP q/q', 'Final GDP q/q',
+        'ISM Manufacturing PMI', 'ISM Services PMI',
+        'Retail Sales m/m', 'Core Retail Sales m/m',
+    })
+    EC_FOLD_FOMC_TITLES = frozenset({
+        'Federal Funds Rate', 'FOMC Economic Projections', 'FOMC Press Conference',
+    })
+
+    @classmethod
+    def _ec_fold_scored_titles(cls):
+        try:
+            from pipelines.economic_calendar import EconomicCalendarPipeline
+            return (set(EconomicCalendarPipeline.POLARITY)
+                    | set(EconomicCalendarPipeline.RATE_DECISION_EVENTS))
+        except Exception:
+            return set(cls.EC_FOLD_POLARITY_FALLBACK) | {'Federal Funds Rate'}
+
+    def _load_ec_event_anchors(self):
+        """(EC event title, date, class) triples from EC's own calendar —
+        the "EC already owns this event" anchor set _check_ec_fold()
+        checks new Geo articles against. Only rows EC actually scores:
+        a POLARITY title, the rate-decision family, SEP, the FOMC press
+        conference, or a Fed Chair speech EC tagged bullish/bearish.
+        Everything else — unscored rows, weekly claims EC doesn't score,
+        non-USD releases, speeches EC never tagged — never anchors.
+        Scheduled dates count whether or not an actual is in yet (a
+        preview is EC's story just as a recap is). The EC cache is USD
+        by construction (fetch() drops non-USD rows before caching).
+        Returns a sorted list of (title, 'YYYY-MM-DD', class) triples,
+        class in {'data', 'fomc', 'speech'}. Read directly from the EC
+        pillar's own persisted cache (same low-coupling pattern
         dashboard.py's _run_partial_refresh() already uses to read other
         pillars' caches) rather than threading EC state through
         fetch_news()'s call signature — Haiku never sees this, only this
-        mechanical matcher does. Returns a list of 'YYYY-MM-DD' strings.
+        mechanical matcher does.
 
         SECOND SOURCE, MERGED IN — confirmed real, not fixed as a side
         effect of any prior change: the economic_calendar cache's `events`
@@ -1840,14 +1973,36 @@ class GeopoliticalPipeline:
         no-ops). The actual still lands in
         /data/permanent_manual_inputs.json (manual_input_pipeline's own
         permanent store) either way, but this method previously never read
-        that file — so a same-day manual FOMC actual entered while the EC
+        that file — so a same-day manual actual entered while the EC
         cache had no matching row was invisible to the fold matcher until
         the next full economic_calendar_pipeline.fetch() happened to
         re-run and merge it via apply_manual_inputs(). Reading
         permanent_manual_inputs.json directly here closes that gap without
         depending on the EC cache's row-mutation path or a fetch cycle
         landing first."""
+        scored = self._ec_fold_scored_titles()
+        try:
+            from pipelines.economic_calendar import EconomicCalendarPipeline
+            exclusions = set(EconomicCalendarPipeline.SCORING_EXCLUSIONS)
+        except Exception:
+            exclusions = {'FOMC Meeting Minutes', 'FOMC Statement'}
         anchors = set()
+
+        def _anchor_class(title, row):
+            if title in exclusions:
+                return None
+            if title in self.EC_FOLD_FOMC_TITLES:
+                return 'fomc'
+            if row.get('is_speech'):
+                # Only a Fed Chair speech EC actually tagged directional.
+                if (row.get('speaker_type') == 'Fed Chair'
+                        and row.get('market_impact') in ('bullish', 'bearish')):
+                    return 'speech'
+                return None
+            if title in scored:
+                return 'data'
+            return None
+
         try:
             ec_cached = cache.load('economic_calendar')
             events = ec_cached.get('data', {}).get('events', []) if ec_cached else []
@@ -1855,14 +2010,13 @@ class GeopoliticalPipeline:
             pulse_logger.log(f"⚠️ EC fold — failed to load economic_calendar cache: {e}", level="WARNING")
             events = []
         for e in events:
-            if e.get('title') not in self.FOMC_FOLD_EVENT_TITLES:
-                continue
-            actual = e.get('actual')
-            if actual in (None, '', 'Pending', 'N/A'):
-                continue
+            title = e.get('title') or ''
             event_date = e.get('event_date', '')
-            if event_date:
-                anchors.add(event_date)
+            if not title or not event_date:
+                continue
+            cls = _anchor_class(title, e)
+            if cls:
+                anchors.add((title, event_date, cls))
 
         try:
             from pipelines.manual_input import manual_input_pipeline
@@ -1877,43 +2031,55 @@ class GeopoliticalPipeline:
             # Key is 'Title::YYYY-MM-DD' when saved with an event_date, or
             # bare 'Title' (legacy / no event_date at save time) otherwise.
             title, _, event_date = key.partition('::')
-            if title not in self.FOMC_FOLD_EVENT_TITLES:
+            if not title:
                 continue
-            if event_date:
-                anchors.add(event_date)
-            else:
+            if not event_date:
                 # No event_date on the manual entry itself — fall back to
                 # its save timestamp's date so a real entered actual still
                 # anchors the fold instead of being silently dropped.
                 ts = entry.get('timestamp', '')
-                if ts:
-                    anchors.add(ts[:10])
+                event_date = ts[:10] if ts else ''
+            if not event_date:
+                continue
+            # Manual rows carry no speaker/market_impact fields here; a
+            # manual actual means EC scored it, so class it by title.
+            if title in exclusions:
+                continue
+            cls = 'fomc' if title in self.EC_FOLD_FOMC_TITLES else ('data' if title in scored else None)
+            if cls:
+                anchors.add((title, event_date, cls))
 
+        if not anchors:
+            pulse_logger.log("⚠️ EC fold inactive — no EC anchors (cache stale/empty); Geo scoring unfolded")
+        else:
+            pulse_logger.log(f"EC fold: {len(anchors)} anchors")
         return sorted(anchors)
 
+    def _load_ec_fomc_anchors(self):
+        """Back-compat: the old FOMC-only loader, now the dates of the
+        general anchor set."""
+        return sorted({date for _, date, _ in self._load_ec_event_anchors()})
+
     def _ec_fold_matches(self, item, ec_anchors):
-        """Sections (a)-(c) of the app-layer EC fold ONLY — event-type
-        phrase match, same meeting window, EC row already has an actual.
-        No reference to kind/condition (d) here. Shared by:
+        """Sections (a)-(c) of the app-layer EC fold ONLY — event phrase
+        match against a specific scored EC event, same window, EC owns
+        the event. No reference to kind/condition (d) here, and no
+        action-exception here either — callers apply those. Shared by:
           - _check_ec_fold() (ingest-time — ALSO gates on Haiku's fresh
             kind judgment for condition (d), see that method), and
           - _reevaluate_pinned_ec_folds() (the pin re-evaluation pass —
-            deliberately does NOT gate on stored kind; see that method's
-            docstring for why that's not the same thing as re-deriving
-            condition (d) with a new string rule).
-        Returns the matched EC event_date string ('YYYY-MM-DD') on a
-        match, or None. Never keys on a person's name alone — no names
-        appear in either phrase list this checks."""
+            which applies the same headline action keep-list, see there).
+        Returns (event_date, headline_matched) on a match, or None.
+        headline_matched says whether the identifying phrase (or the
+        FOMC qualifier+term pair) was found in the HEADLINE — a
+        first_print folds only on a headline match; a follow_up may
+        match anywhere in the text. Never keys on a person's name
+        alone — no names appear in any phrase list this checks."""
         if not ec_anchors:
             return None
-        text = f"{item.get('headline', '')} {item.get('description', '')} {item.get('summary', '')}".lower()
-        event_type_match = any(self._keyword_matches(text, p) for p in self.FOMC_FOLD_PRIMARY_PHRASES)
-        if not event_type_match:
-            has_week_phrase = self._keyword_matches(text, self.FOMC_FOLD_WEEK_PHRASE)
-            has_action_word = any(self._keyword_matches(text, w) for w in self.FOMC_FOLD_WEEK_ACTION_WORDS)
-            event_type_match = has_week_phrase and has_action_word
-        if not event_type_match:  # (a)
-            return None
+        headline = (item.get('headline', '') or '')
+        text = f"{headline} {item.get('description', '')} {item.get('summary', '')}".lower()
+        headline_lower = headline.lower()
         article_date_str = (
             (item.get('published_at') or '').strip()
             or (item.get('date') or '').strip()
@@ -1921,28 +2087,69 @@ class GeopoliticalPipeline:
         )
         parsed = self._pin_parsed_timestamp(article_date_str)
         if parsed is None:
-            return None  # fail closed — can't confirm the meeting window
-        for event_date_str in ec_anchors:
+            return None  # fail closed — can't confirm the window
+        windows = {
+            'data': self.EC_FOLD_WINDOW_DATA,
+            'fomc': self.EC_FOLD_WINDOW_FOMC,
+            'speech': self.EC_FOLD_WINDOW_SPEECH,
+        }
+        best = None
+        for title, event_date_str, cls in ec_anchors:
             try:
                 event_dt = datetime.strptime(event_date_str, '%Y-%m-%d').replace(tzinfo=timezone.utc)
             except (ValueError, TypeError):
                 continue
-            if event_dt <= parsed <= event_dt + timedelta(days=self.FOMC_FOLD_WINDOW_DAYS):
-                return event_date_str  # (b) + (c) together
-        return None
+            lo, hi = windows.get(cls, self.EC_FOLD_WINDOW_DATA)
+            if not (event_dt + timedelta(days=lo) <= parsed <= event_dt + timedelta(days=hi)):
+                continue  # (b) — outside this event's window
+            phrases = self._ec_fold_title_phrases(title)
+            headline_match = any(self._keyword_matches(headline_lower, ph) for ph in phrases)
+            text_match = headline_match or any(self._keyword_matches(text, ph) for ph in phrases)
+            if cls == 'speech' and not text_match:
+                # A tagged Fed Chair speech: the Chair's name (or Fed/FOMC)
+                # in the headline, inside the (0,+1) window, is the speech.
+                if self.EC_FOLD_FED_QUALIFIER_RE.search(headline_lower):
+                    headline_match = True
+                    text_match = True
+            if cls == 'fomc' and not text_match:
+                # FOMC family: headline must carry a Fed qualifier AND a
+                # rate term; bare 'press conference' / 'rate hike' never match.
+                if self._ec_fold_fomc_match(headline):
+                    headline_match = True
+                    text_match = True
+            if not text_match:  # (a)
+                continue
+            # Nearest-dated anchor wins the log, not the first in sorted order.
+            if best is None or abs((parsed - event_dt).days) < best[2]:
+                best = (event_date_str, headline_match, abs((parsed - event_dt).days))
+        if best is None:
+            return None
+        return best[0], best[1]
 
     def _check_ec_fold(self, item, ec_anchors):
         """Section 2 app-layer fold (ingest-time). ALL of the following
         must hold:
-          (a)+(b)+(c) — mechanical, see _ec_fold_matches() above.
-          (d) NO NEW FACT — NOT re-derived here; consumes Haiku's own kind
-              judgment already on the item (kind == 'follow_up'). A
-              first_print item never folds, regardless of (a)/(b)/(c) —
-              it may still be a genuine new-fact story EC doesn't have.
+          (a)+(b)+(c) — mechanical, see _ec_fold_matches() above. (b) is
+              per class: data (-4,+1), FOMC (-7,+2), tagged Fed Chair
+              speech (0,+1), so a PREVIEW folds just as a recap does,
+              for any scored EC event.
+          (d) NO NEW FACT — a follow_up folds on a text match; a
+              first_print folds ONLY on a headline match AND with no
+              concrete new action in the headline (see _ec_fold_action).
+              A preview/recap of the scheduled event is EC's story, and
+              EC scores the event itself when it lands. A first_print
+              reporting a concrete new political or geopolitical action
+              never folds — that is Geo's story.
         """
-        if item.get('kind') != 'follow_up':  # (d) — Haiku's own call, not re-derived here
+        matched = self._ec_fold_matches(item, ec_anchors)
+        if matched is None:
             return False
-        return self._ec_fold_matches(item, ec_anchors) is not None
+        _, headline_match = matched
+        if self._ec_fold_action(item.get('headline', ''), item):
+            return False
+        if item.get('kind') == 'follow_up':
+            return True  # (d) — Haiku's own call, not re-derived here
+        return bool(headline_match)
 
     _EC_SURVEY_PHRASES = (
         'consumer confidence',
@@ -2189,13 +2396,14 @@ class GeopoliticalPipeline:
             which was already approved for the ingest-time fold.
         KNOWN LIMITATION, stated plainly: this means the pass cannot
         distinguish "a pure recap" from "a sharp new fact that also
-        happens to name the press conference/rate decision and falls in
-        the same date window" — only a live Haiku read of the article
-        text can make that call reliably, which is exactly why ingest-
-        time classification keeps requiring kind == 'follow_up'
-        explicitly and this pass does not. FOMC_FOLD_PRIMARY_PHRASES are
-        specific enough that this is a narrow risk in practice, but it is
-        not the same guarantee ingest-time classification provides.
+        happens to name the scheduled event and falls in the same date
+        window" — only a live Haiku read of the article text can make
+        that call reliably. This pass therefore applies the same two
+        guards as ingest-time: the headline action keep-list, and the
+        first-print headline-match rule. A legacy pin's stored kind is
+        still not evidence either way (see above), so a follow_up pin
+        folds on a text match while a first_print pin needs a headline
+        match — the same split _check_ec_fold() makes.
 
         "Score before/after" is logged at the pinned-set level (this
         pass's own calculate_score() over the pin list alone, before vs
@@ -2214,23 +2422,31 @@ class GeopoliticalPipeline:
             return
         if not pins:
             return
-        ec_anchors = self._load_ec_fomc_anchors()
+        ec_anchors = self._load_ec_event_anchors()
         score_before = self.calculate_score([dict(p) for p in pins], [])
         changed = False
         for pin in pins:
             headline = pin.get('headline', '(untitled)')
             old_kind = pin.get('kind', 'first_print')
-            matched_date = self._ec_fold_matches(pin, ec_anchors)
-            if matched_date is not None and old_kind != 'follow_up':
+            matched = self._ec_fold_matches(pin, ec_anchors)
+            # Same rules as ingest-time: a headline action keeps the pin in
+            # Geo, and a first_print pin folds only on a headline match.
+            # (V4: the old pass folded any (a)-(c) match, so it could
+            # silence a pinned action story ingest-time had kept.)
+            fold = False
+            if matched is not None and not self._ec_fold_action(headline, pin):
+                matched_date, headline_match = matched
+                fold = old_kind == 'follow_up' or bool(headline_match)
+            if fold and old_kind != 'follow_up':
                 pin['kind'] = 'follow_up'
                 changed = True
                 pulse_logger.log(
                     f"🔗 Pin EC-fold re-evaluation | '{headline[:60]}' | matched EC {matched_date} | "
                     f"kind {old_kind} → follow_up (now excluded from score)"
                 )
-            elif matched_date is not None:
+            elif matched is not None:
                 pulse_logger.log(
-                    f"🔗 Pin EC-fold re-evaluation | '{headline[:60]}' | matched EC {matched_date} | "
+                    f"🔗 Pin EC-fold re-evaluation | '{headline[:60]}' | matched EC {matched[0]} | "
                     f"kind already follow_up, no change"
                 )
             else:
@@ -6302,8 +6518,8 @@ CONTEXT: {context}"""
                 'reaction_only': 0, 'folded': 0, 'event_folded': 0,
             }
             return 0.0
-        # Loaded once per call — see FOMC_FOLD_* / _check_ec_fold() above.
-        ec_anchors = self._load_ec_fomc_anchors()
+        # Loaded once per call — see EC_FOLD_* / _check_ec_fold() above.
+        ec_anchors = self._load_ec_event_anchors()
         weighted_sum = 0.0
         total_weight = 0.0
         haiku_tier_count = 0

@@ -16,6 +16,10 @@ BLOCKLIST_FILE = '/data/ec_blocklist.json'
 class EconomicCalendarPipeline:
     def __init__(self):
         self.timezone = pytz.timezone(TIMEZONE)
+        # Speech events already checked and found 'no_signal' this process
+        # (title|date) — the detector must not re-run every fetch cycle
+        # and tag hours later off post-speech coverage.
+        self._speech_no_signal_seen = set()
         self.cache_key = "economic_calendar"
         self.url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         self.headers = {
@@ -483,7 +487,10 @@ class EconomicCalendarPipeline:
             response = fetch_with_retry(url, params=params, timeout=10)
             articles = response.json().get('data', [])
             if not articles:
-                return 'neutral', 0.5, 'T2'
+                # No usable rate-policy signal found — NOT a neutral speech.
+                # Callers must not save this as an actual; the event stays
+                # result 'speech' and is skipped in scoring.
+                return 'no_signal', 0.5, 'T2'
 
             bearish_keywords = ['hawkish', 'hike', 'tighten', 'inflation concern', 'higher for longer', 'no cuts', 'tariff', 'restrictive']
             bullish_keywords = ['dovish', 'cut', 'ease', 'pivot', 'supportive', 'pause', 'accommodative', 'rate cut']
@@ -505,7 +512,9 @@ class EconomicCalendarPipeline:
             elif bullish_count > bearish_count:
                 sentiment = 'bullish'
             else:
-                sentiment = 'neutral'
+                # No rate-policy keywords, or a tie: no signal found, not
+                # a neutral verdict on the speech itself.
+                sentiment = 'no_signal'
 
             tier = 'T2'
             if speaker_type == 'Presidential':
@@ -513,8 +522,8 @@ class EconomicCalendarPipeline:
 
             return sentiment, confidence, tier
         except Exception as e:
-            pulse_logger.log(f"⚠️ Speech auto-detect failed for {event_title}: {e}", level="WARNING")
-            return 'neutral', 0.5, 'T2'
+            pulse_logger.log(f"⚠️ Speech auto-detect lookup_error for {event_title}: {e}", level="WARNING")
+            return 'no_signal', 0.5, 'T2'
 
     def _haiku_presidential_tier(self, event_title, articles):
         """Classify a Presidential speech by market-impact tier via Haiku.
@@ -789,6 +798,14 @@ class EconomicCalendarPipeline:
             # Tier-3 title-prefix wildcard removed — caused cross-date contamination
             # when the same event title appeared on multiple days in the same week.
             manual = manual_inputs.get(key) or manual_inputs.get(title)
+            if (manual and event.get('is_speech') and manual.get('actual') == 'neutral'
+                    and manual.get('confidence', 0.75) == 0.5):
+                # Stored auto-detect neutral (the old default): the detector
+                # found no rate-policy signal, which is 'no_signal', not a
+                # verdict. A human manual neutral carries confidence 0.75
+                # and is kept. Ignore the auto one so it is never re-applied.
+                pulse_logger.log(f"🎙️ Ignoring stored auto-neutral for speech: {title} — no signal, not tagged")
+                manual = None
             if manual:
                 event['actual'] = manual['actual']
                 event['story_url'] = manual.get('story_url')
@@ -933,17 +950,22 @@ class EconomicCalendarPipeline:
                             t = event_row['title']
                             today_key = manual_input_pipeline.make_key(t, event_row.get('event_date', ''))
                             existing = all_inputs.get(today_key) or all_inputs.get(t)
+                            if (t, event_row.get('event_date', '')) in self._speech_no_signal_seen:
+                                existing = True  # already checked: no signal, don't re-run
                             if not existing:
                                 pulse_logger.log(f"🎙️ Auto-detecting speech sentiment for: {event_row['title']}")
                                 speaker_type_local = event_row.get('speaker_type', 'Other')
                                 sentiment, conf, tier = self.auto_detect_speech_sentiment(
                                     event_row['title'], speaker_type=speaker_type_local
                                 )
-                                if sentiment:
+                                if sentiment == 'no_signal':
+                                    self._speech_no_signal_seen.add((t, event_row.get('event_date', '')))
+                                    pulse_logger.log(f"🎙️ No rate-policy signal for: {event_row['title']} — not tagged, judged by Geo")
+                                elif sentiment:
                                     manual_input_pipeline.save_actual(event_row['title'], sentiment, None, event_date=event_row.get('event_date', ''), confidence=conf)
                                     pulse_logger.log(f"✅ Auto-tagged {event_row['title']} as {sentiment} (confidence: {conf:.2f})")
-                                if speaker_type_local == 'Presidential' and tier:
-                                    event_row['speech_tier'] = tier
+                                    if speaker_type_local == 'Presidential' and tier:
+                                        event_row['speech_tier'] = tier
                     except Exception as e:
                         pulse_logger.log(f"⚠️ Speech trigger check failed: {e}", level="WARNING")
 
