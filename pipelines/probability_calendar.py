@@ -76,7 +76,7 @@ DATA SOURCES (all already used by this codebase)
   * Red-folder events: the EC pipeline's cache — this week only. The
     calendar works week to week (Pierre, 2026-11-09: the next-week
     baseline was all-MID noise and was removed).
-  * FOMC decision dates + US market calendar: static tables below (2026–2027).
+  * FOMC decision dates + US market calendar: static tables below (2026–2028).
   * Ranges / overnight travel / weekend gap: Yahoo bars via yfinance, the
     pattern used by pipelines/market_structure.py. The travel lock judges
     the FULL overnight session range against the locked 2% line
@@ -142,17 +142,26 @@ EARNINGS_PATH = os.path.join(
 
 # ── FOMC decision days (scheduled meetings ending in a rate decision) ──────
 # Verify against federalreserve.gov/monetarypolicy/fomccalendars.htm before
-# extending past 2027.
+# extending past Jan 2028. 2027 follows the Fed's REVISED schedule (press
+# release of 2026-11-12): the Oct 26-27 meeting is strategy-only with no policy
+# decision (so it is not a decision day), and the Dec 7-8 meeting moved to
+# Nov 16-17. Only the Jan 25-26, 2028 meeting is published for 2028 so far;
+# add the rest of 2028 when the Fed announces it.
 FOMC_DECISION_DATES = {
     # 2026
     date(2026, 1, 28), date(2026, 3, 18), date(2026, 4, 29), date(2026, 6, 17),
     date(2026, 7, 29), date(2026, 9, 16), date(2026, 10, 28), date(2026, 12, 9),
     # 2027
-    date(2027, 1, 27), date(2027, 3, 17), date(2027, 4, 28), date(2027, 6, 16),
-    date(2027, 7, 28), date(2027, 9, 15), date(2027, 10, 27), date(2027, 12, 8),
+    date(2027, 1, 27), date(2027, 3, 17), date(2027, 4, 28), date(2027, 6, 9),
+    date(2027, 7, 28), date(2027, 9, 15), date(2027, 11, 17),
+    # 2028 (January only, tentative until confirmed at the prior meeting)
+    date(2028, 1, 26),
 }
 
-# ── US market calendar, 2026–2027 ───────────────────────────────────────────
+# ── US market calendar, 2026–2028 ───────────────────────────────────────────
+# Source: NYSE Group holiday and early-closings calendar (2026, 2027, 2028).
+# Jan 1, 2028 falls on a Saturday: NYSE observes no New Year's holiday that
+# year (Dec 31, 2027 is a normal session), so there is no 2028 entry for it.
 # Full closures: no session at all (the day simply isn't rated).
 FULL_CLOSE = {
     date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
@@ -161,6 +170,9 @@ FULL_CLOSE = {
     date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15), date(2027, 3, 26),
     date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6),
     date(2027, 11, 25), date(2027, 12, 24),
+    date(2028, 1, 17), date(2028, 2, 21), date(2028, 4, 14), date(2028, 5, 29),
+    date(2028, 6, 19), date(2028, 7, 4), date(2028, 9, 4), date(2028, 11, 23),
+    date(2028, 12, 25),
 }
 # Names for the full closures above — a closure day still appears in
 # the strip (DON'T LOOK, holiday named), so a holiday never slips
@@ -186,6 +198,15 @@ HOLIDAY_NAMES = {
     date(2027, 9, 6): "Labor Day",
     date(2027, 11, 25): "Thanksgiving Day",
     date(2027, 12, 24): "Christmas Day (observed)",
+    date(2028, 1, 17): "Martin Luther King Jr. Day",
+    date(2028, 2, 21): "Presidents Day",
+    date(2028, 4, 14): "Good Friday",
+    date(2028, 5, 29): "Memorial Day",
+    date(2028, 6, 19): "Juneteenth",
+    date(2028, 7, 4): "Independence Day",
+    date(2028, 9, 4): "Labor Day",
+    date(2028, 11, 23): "Thanksgiving Day",
+    date(2028, 12, 25): "Christmas Day",
 }
 # Bond market closed while equities/futures trade: structurally thin sessions.
 BOND_CLOSED_THIN = {
@@ -193,10 +214,15 @@ BOND_CLOSED_THIN = {
     date(2026, 11, 11): "Veterans Day",
     date(2027, 10, 11): "Columbus Day",
     date(2027, 11, 11): "Veterans Day",
+    # 2028: Columbus Day only. Veterans Day (Nov 11) falls on a Saturday, and
+    # the bond-market treatment of a Saturday holiday is not verified, so it
+    # is left out rather than guessed. Check SIFMA's 2028 recommendation.
+    date(2028, 10, 9): "Columbus Day",
 }
 # Shortened equity sessions (early close) — futures follow in the evening.
 HALF_DAYS = {
     date(2026, 11, 27), date(2026, 12, 24), date(2027, 11, 26),
+    date(2028, 7, 3), date(2028, 11, 24),
 }
 
 # FOMC-day machinery on the Forex Factory feed (mirrors the EC pipeline's
