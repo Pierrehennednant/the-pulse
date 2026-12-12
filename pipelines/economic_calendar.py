@@ -200,19 +200,70 @@ class EconomicCalendarPipeline:
         'Federal Funds Rate', 'FOMC Press Conference', 'FOMC Economic Projections'
     )
 
-    # SEP rate-path rule (candidate, staged not merged): score the PATH
-    # surprise, not the rate decision. The manual 'FOMC Economic
-    # Projections' actual is the NEXT-year year-end median from the new
-    # SEP; SEP_PATH_BASELINE is that same year's median from the PRIOR
-    # SEP. Same-year vs same-year, manually updated each SEP cycle.
+    # SEP rate-path rule: score the PATH surprise, not the rate decision.
+    # The manual 'FOMC Economic Projections' actual is the NEXT-year
+    # year-end median from the new SEP, compared same-year vs same-year
+    # against the PRIOR SEP's median for that year.
     # December 2026: new SEP next-year (2027) median 4.6 vs September
     # 2026 SEP 2027 median 4.1 = +50bp = two bearish steps. Symmetric:
-    # a lower next-year median scores bullish by the same steps. This
-    # replaces the old current-year baseline (3.8, June 2026 median),
-    # which would have falsely scored an unchanged 2026 median bearish.
-    SEP_PATH_BASELINE = 4.1
+    # a lower next-year median scores bullish by the same steps.
+    #
+    # The prior-SEP baseline is looked up by the event's date from
+    # SEP_FFR_MEDIANS (release date -> {year: fed funds median}), never a
+    # single constant that someone must remember to edit. ADD A ROW AFTER
+    # EVERY SEP RELEASE (source: federalreserve.gov/monetarypolicy/
+    # fomcprojtabl<YYYYMMDD>.htm, "Federal funds rate" median row). If the
+    # row for the preceding SEP is missing, the event is left unscored and
+    # a WARNING is logged — it is never scored against an older SEP.
+    SEP_FFR_MEDIANS = {
+        '2026-09-16': {2026: 4.1, 2027: 4.1, 2028: 3.9, 2029: 3.6},
+        '2026-12-09': {2026: 4.1, 2027: 4.6, 2028: 4.1, 2029: 3.6},
+    }
+    # SEPs are quarterly (~84-98 days apart). A baseline older than this is
+    # a skipped SEP, not the "prior" one.
+    SEP_MAX_BASELINE_AGE_DAYS = 110
     SEP_PATH_STEP_SCORE = 0.25  # one 25bp step
     SEP_PATH_MAX_STEPS = 2
+
+    def _sep_baseline(self, event_date):
+        """Prior-SEP median for the NEXT calendar year relative to the event.
+
+        Returns the baseline float, or None when no valid prior-SEP row is on
+        file (missing/malformed event_date, no row for that year, or the
+        newest earlier row is older than SEP_MAX_BASELINE_AGE_DAYS). None
+        means "do not score" — callers must not substitute another value."""
+        try:
+            ev = datetime.strptime(str(event_date)[:10], '%Y-%m-%d').date()
+        except (ValueError, TypeError):
+            pulse_logger.log(
+                f"⚠️ SEP baseline: unusable event_date {event_date!r} — SEP left unscored",
+                level="WARNING")
+            return None
+        target_year = ev.year + 1
+        prior = []
+        for rel, medians in self.SEP_FFR_MEDIANS.items():
+            rel_d = datetime.strptime(rel, '%Y-%m-%d').date()
+            if rel_d < ev:
+                prior.append((rel_d, medians))
+        if not prior:
+            pulse_logger.log(
+                f"⚠️ SEP baseline: no prior SEP on file before {ev} — add a row to "
+                f"SEP_FFR_MEDIANS; SEP left unscored", level="WARNING")
+            return None
+        rel_d, medians = max(prior, key=lambda p: p[0])
+        age = (ev - rel_d).days
+        if age > self.SEP_MAX_BASELINE_AGE_DAYS:
+            pulse_logger.log(
+                f"⚠️ SEP baseline STALE: newest SEP row is {rel_d} ({age} days before "
+                f"{ev}) — a SEP release was skipped; add its row to SEP_FFR_MEDIANS. "
+                f"SEP left unscored", level="WARNING")
+            return None
+        if target_year not in medians:
+            pulse_logger.log(
+                f"⚠️ SEP baseline: SEP {rel_d} has no {target_year} median — SEP left unscored",
+                level="WARNING")
+            return None
+        return medians[target_year]
 
     # Inflation metrics — higher = more inflation = bearish for equities
     # Beat/miss logic inverts: miss = less inflation = bullish, beat = more inflation = bearish
@@ -282,15 +333,15 @@ class EconomicCalendarPipeline:
         return self.EVENT_DEFINITIONS.get(title.lower().strip())
 
 
-    def get_market_implication(self, title, actual, forecast, previous, priced_action=None):
+    def get_market_implication(self, title, actual, forecast, previous, priced_action=None, event_date=''):
         """Verdict and direction come from the scoring logic below; the display
         text is the plain-English definition of the data point when we have one,
         falling back to the old narrative for unknown events."""
         verdict, direction, narrative = self._get_market_implication_detail(
-            title, actual, forecast, previous, priced_action)
+            title, actual, forecast, previous, priced_action, event_date)
         return verdict, direction, self._event_definition(title) or narrative
 
-    def _get_market_implication_detail(self, title, actual, forecast, previous, priced_action=None):
+    def _get_market_implication_detail(self, title, actual, forecast, previous, priced_action=None, event_date=''):
         if actual in ['hawkish', 'dovish', 'neutral', 'bearish', 'bullish']:
             if actual in ['hawkish', 'bearish']:
                 return 'bearish', 'bearish', f"{title} — Bearish tone detected. Rate fears or hawkish stance, bearish for equities."
@@ -313,12 +364,12 @@ class EconomicCalendarPipeline:
             return self._rate_decision_implication(title, actual, priced_action)
 
         # FOMC Economic Projections (SEP dot plot): compared against the
-        # LOCKED prior-SEP same-year median (SEP_PATH_BASELINE), never a
-        # forecast — same 'N/A'-forecast
+        # Prior-SEP same-year median (SEP_FFR_MEDIANS, looked up by the event's
+        # date), never a forecast — same 'N/A'-forecast
         # reasoning as the rate-decision branch above, must run before the
         # shared value parser.
         if title == 'FOMC Economic Projections':
-            return self._sep_implication(title, actual)
+            return self._sep_implication(title, actual, event_date)
 
         try:
             actual_val = float(actual.replace('%', '').replace('K', '').replace('M', '').replace('B', '').replace('T', ''))
@@ -428,29 +479,36 @@ class EconomicCalendarPipeline:
             f'{self._format_bps(priced_bps)} — {verb}'
         )
 
-    def _sep_implication(self, title, actual):
+    def _sep_implication(self, title, actual, event_date=''):
         """FOMC Economic Projections (SEP dot plot) — NEXT-year year-end
         median only (GDP/unemployment/PCE/current-year/longer-run ignored).
-        Compared same-year vs same-year against SEP_PATH_BASELINE, the
-        prior SEP's median for that same next year. Neutral band is ±0.1
+        Compared same-year vs same-year against the prior SEP's median for
+        that same next year (_sep_baseline). Neutral band is ±0.1
         around the baseline: dots move in eighths and the published median
         is one decimal, so this range reflects rounding/one-or-two-vote
-        drift, not a real path change."""
+        drift, not a real path change. No valid baseline on file → pending,
+        never scored against a different SEP."""
         try:
             median = float(str(actual).replace('%', '').strip())
         except (ValueError, TypeError):
             return 'pending', 'unknown', f'{title} — cannot parse median ({actual!r})'
-        delta = round((median - self.SEP_PATH_BASELINE) * 10)  # tenths from baseline
+        baseline = self._sep_baseline(event_date)
+        if baseline is None:
+            return 'pending', 'unknown', (
+                f'{title} — no prior-SEP baseline on file for {event_date or "unknown date"}, '
+                f'not scored (add the last SEP to SEP_FFR_MEDIANS)'
+            )
+        delta = round((median - baseline) * 10)  # tenths from baseline
         if abs(delta) <= 1:
             return 'inline', 'neutral', (
                 f'{title} — next-year median {median} vs prior SEP same-year '
-                f'{self.SEP_PATH_BASELINE} — within rounding/vote-drift band, no path change'
+                f'{baseline} — within rounding/vote-drift band, no path change'
             )
         market_impact = 'bearish' if delta > 0 else 'bullish'
         tone = 'hawkish' if market_impact == 'bearish' else 'dovish'
         return 'sep_surprise', market_impact, (
             f'{title} — next-year median {median} vs prior SEP same-year '
-            f'{self.SEP_PATH_BASELINE} — {tone} shift'
+            f'{baseline} — {tone} shift'
         )
 
     def is_speech_event(self, title):
@@ -812,8 +870,9 @@ class EconomicCalendarPipeline:
 
     def _sep_score(self, event):
         """Independently re-derive the SEP path score from the event's own
-        actual field (next-year median) vs SEP_PATH_BASELINE (prior SEP
-        same-year median). 0.25 per 25bp step, capped at 2 steps (±0.50):
+        actual field (next-year median) vs the prior SEP's same-year median
+        (_sep_baseline; 0.0 when none is on file). 0.25 per 25bp step, capped
+        at 2 steps (±0.50):
         +50bp = -0.50, +25bp = -0.25, -25bp = +0.25. Higher median (more
         hikes priced) = bearish; lower = bullish. Symmetric and regime-
         agnostic — the same rule scores a hiking, cutting, or pausing
@@ -823,7 +882,10 @@ class EconomicCalendarPipeline:
             median = float(str(event.get('actual', '')).replace('%', '').strip())
         except (ValueError, TypeError):
             return 0.0
-        delta = round((median - self.SEP_PATH_BASELINE) * 10)  # tenths from baseline
+        baseline = self._sep_baseline(event.get('event_date', ''))
+        if baseline is None:
+            return 0.0
+        delta = round((median - baseline) * 10)  # tenths from baseline
         if abs(delta) <= 1:
             return 0.0
         steps = min(self.SEP_PATH_MAX_STEPS, max(1, round(abs(delta) / 2.5)))
@@ -978,7 +1040,8 @@ class EconomicCalendarPipeline:
                     event['dots_signal'] = manual.get('dots_signal')
                 result, market_impact, reason = self.get_market_implication(
                     event['title'], manual['actual'], event['forecast'], event['previous'],
-                    priced_action=manual.get('priced_action')
+                    priced_action=manual.get('priced_action'),
+                    event_date=event.get('event_date', '')
                 )
                 event['result'] = result
                 event['market_impact'] = market_impact

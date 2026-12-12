@@ -250,7 +250,8 @@ def manual_input():
                             result, market_impact, reason = economic_calendar_pipeline.get_market_implication(
                                 event_title, actual_value,
                                 event.get('forecast', ''), event.get('previous', ''),
-                                priced_action=priced_action
+                                priced_action=priced_action,
+                                event_date=event.get('event_date', '')
                             )
                             event['actual'] = actual_value
                             event['result'] = result

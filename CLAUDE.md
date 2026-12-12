@@ -92,6 +92,8 @@ Economic calendar events are scored by relative deviation from forecast with pol
 | ISM Manufacturing PMI, ISM Services PMI | +1 | Beat = bullish |
 | Retail Sales m/m, Core Retail Sales m/m | +1 | Beat = bullish |
 
+**FOMC Economic Projections (SEP) baseline:** scored against the prior SEP's fed-funds median for the same next year, looked up by event date in `SEP_FFR_MEDIANS` (`pipelines/economic_calendar.py`). **After every SEP release (Mar/Jun/Sep/Dec), add that release's row** (source: federalreserve.gov `fomcprojtabl<YYYYMMDD>.htm`, federal funds rate median). If the preceding SEP's row is missing or older than 110 days, the SEP is left unscored with a `⚠️ SEP baseline` warning — never scored against an older SEP.
+
 Events not in the POLARITY map log a warning and fall back to the `market_impact` direction. Speeches are manually tagged via the dashboard. Unknown events use flat base score ±0.40. Blocked events are excluded via the EC blocklist.
 
 ## Macro Sentiment Signal Thresholds
