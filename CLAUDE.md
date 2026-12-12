@@ -289,7 +289,7 @@ Haiku assigns tier, direction, confidence, and reasoning for every geo article a
 
 ## AI Usage
 
-- **Geopolitical pipeline:** Claude Haiku (`claude-haiku-4-5-20251001`) for story classification (relevance, direction, tier, confidence, reasoning, summary), pin comparison, and tier backfill. Do not swap models without verifying prompt/cost fit.
+- **Geopolitical pipeline:** Claude Haiku (`claude-haiku-5-5`) for story classification (relevance, direction, tier, confidence, reasoning, summary), pin comparison, and tier backfill. Do not swap models without verifying prompt/cost fit.
 
 ## Data Sources
 
