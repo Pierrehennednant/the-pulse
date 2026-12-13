@@ -296,6 +296,27 @@ def _prior_trading_day(d):
     return d
 
 
+def _completed_sessions(daily_bars, today, now):
+    """Daily bars that are genuinely finished trading-day sessions.
+
+    A bar counts only if its date is a real trading day (never a weekend
+    or full-closure date) AND the session is over: an earlier date, or
+    today's date once the 16:00 ET close has passed. Without the
+    trading-day test, the daily bar Yahoo opens for the Sunday-evening
+    reopen (dated Sunday, minutes old) passed the 16:00 clock test and
+    became the "prior session" — Monday's exhaustion read and the travel
+    prior_close were then taken from a few minutes of Sunday evening
+    instead of Friday's settled session (Dec 13, 2026, 6:35 PM ET)."""
+    done = []
+    for ts, o, h, l, c in daily_bars:
+        d = ts.date()
+        if not _is_trading_day(d):
+            continue
+        if d < today or (d == today and now.time() >= time(16, 0)):
+            done.append((d, o, h, l, c))
+    return done
+
+
 def _release_landed(day, today):
     """Whether a red-folder release day's print has landed, judged the
     same way the checkpoints judge it: a past date has landed; a future
@@ -850,11 +871,7 @@ class ProbabilityCalendar:
 
         # NQ daily bars → completed sessions and range percentiles.
         nq_daily = self._fetch_bars("NQ=F", "2y", "1d")
-        completed = []
-        for ts, o, h, l, c in nq_daily:
-            d = ts.date()
-            if d < today or (d == today and now.time() >= time(16, 0)):
-                completed.append((d, o, h, l, c))
+        completed = _completed_sessions(nq_daily, today, now)
         if completed:
             ranges = [h - l for _, _, h, l, _c in completed]
             facts["prev_rank"] = _pct_rank(ranges, ranges[-1])
