@@ -574,7 +574,7 @@
                     <span class="flag-source">${e.time_est}</span>
                     ${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="margin-left:auto;background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Remove from today's calendar">✕</button>` : ''}
                 </div>
-                <div class="data-row"><span class="data-label">Previous</span><span class="data-value">${e.previous}</span></div>
+                <div class="data-row"><span class="data-label">Previous</span><span class="data-value">${e.previous_display || e.previous}${e.previous_override ? ` <span title="Edited by hand — the feed shows ${e.previous}" style="color:#f39c12">✎</span>` : ''}${(!isSpeech && e.title !== 'FOMC Statement') ? ` <button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" title="Correct a revised Previous (display only — never changes the score)" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:0 6px;font-size:10px;cursor:pointer;line-height:1.6">edit</button>` : ''}</span></div>
                 ${isRateDecision
                     ? `<div class="data-row"><span class="data-label">Priced Action</span><span class="data-value">${e.priced_action || 'Not yet entered'}</span></div>`
                     : `<div class="data-row"><span class="data-label">Expected</span><span class="data-value">${e.forecast}</span></div>`}
@@ -1427,6 +1427,26 @@
         } catch(e) {
             unlockEcActions(btn, originalText);
             alert('Error: ' + e.message);
+        }
+    }
+
+    async function editPrevious(eventTitle, eventDate) {
+        const v = prompt('Revised Previous for ' + eventTitle + ' (display only; never changes the score). Leave blank to clear an edit:', '');
+        if (v === null) return;
+        try {
+            const response = await fetch('/api/previous_override', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({event_title: eventTitle, event_date: eventDate || '', previous_value: v.trim()})
+            });
+            const result = await response.json();
+            if (result.status === 'saved' || result.status === 'cleared') {
+                setTimeout(() => { fetchData(); scheduleRefresh(); }, 500);
+            } else {
+                alert('Failed: ' + (result.error || 'Unknown error'));
+            }
+        } catch(err) {
+            alert('Error: ' + err.message);
         }
     }
 

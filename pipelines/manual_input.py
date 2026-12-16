@@ -16,6 +16,10 @@ class ManualInputPipeline:
         self.timezone = pytz.timezone(TIMEZONE)
         self.cache_key = "manual_inputs"
         self.permanent_file = "/data/permanent_manual_inputs.json"
+        # Display-only Previous corrections (utils/previous_override.py). Kept
+        # apart from permanent_file: an entry there means "an actual was
+        # entered" and scores; an entry here never scores.
+        self.previous_override_file = "/data/previous_overrides.json"
         self.headers = {'User-Agent': 'Mozilla/5.0'}
         # Engine-side pull state (see _pull_remote). Each Railway service has
         # its own /data volume, so entries saved on the dashboard (web) service
@@ -139,6 +143,60 @@ class ManualInputPipeline:
         merged = dict(local)
         merged.update(remote)
         return merged
+
+    def _load_previous_raw(self):
+        try:
+            with open(self.previous_override_file, 'r') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def get_previous_overrides(self):
+        """Live overrides only: entries older than 7 days (the same horizon
+        as manual inputs) are ignored."""
+        now = datetime.now(self.timezone)
+        fresh = {}
+        for key, data in self._load_previous_raw().items():
+            try:
+                ts = datetime.fromisoformat(data['timestamp'])
+                if ts.tzinfo is None:
+                    ts = self.timezone.localize(ts)
+                if (now - ts).total_seconds() < 604800:
+                    fresh[key] = data
+            except Exception:
+                continue
+        return fresh
+
+    def save_previous_override(self, event_title, event_date, value, feed_previous):
+        """feed_previous = the feed's Previous at the moment of the edit; the
+        override expires as soon as the feed's value changes from it."""
+        try:
+            overrides = self.get_previous_overrides()
+            key = self.make_key(event_title, event_date)
+            overrides[key] = {
+                'value': value,
+                'feed_previous': feed_previous,
+                'timestamp': datetime.now(self.timezone).isoformat(),
+            }
+            atomic_write_json(self.previous_override_file, overrides)
+            pulse_logger.log(f"✓ Previous override saved | {key}: {value} (feed shows {feed_previous})")
+            return True
+        except Exception as e:
+            error_handler.handle(e, "Previous Override")
+            return False
+
+    def drop_previous_overrides(self, keys):
+        """Remove overrides by key. Returns the number removed."""
+        try:
+            overrides = self.get_previous_overrides()
+            removed = [k for k in keys if overrides.pop(k, None) is not None]
+            if removed:
+                atomic_write_json(self.previous_override_file, overrides)
+            return len(removed)
+        except Exception as e:
+            error_handler.handle(e, "Previous Override")
+            return 0
 
     def clear_old_inputs(self):
         try:

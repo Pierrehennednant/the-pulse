@@ -10,6 +10,7 @@ from utils.cache import cache
 from utils.logger import pulse_logger
 from utils.error_handler import error_handler
 from pipelines.manual_input import manual_input_pipeline
+from utils.previous_override import merge_previous_overrides
 
 BLOCKLIST_FILE = '/data/ec_blocklist.json'
 
@@ -1006,6 +1007,36 @@ class EconomicCalendarPipeline:
                     )
         return round(score / max(count, 1), 2) if count > 0 else 0.0
 
+    def apply_previous_overrides(self, events):
+        """Attach display-only Previous corrections (see
+        utils/previous_override.py). Never raises: a failure here must not
+        take the pillar down, and nothing here feeds scoring."""
+        try:
+            overrides = manual_input_pipeline.get_previous_overrides()
+            events, expired = merge_previous_overrides(events, overrides)
+            if expired:
+                manual_input_pipeline.drop_previous_overrides(expired)
+                for key in expired:
+                    pulse_logger.log(f"↺ Previous override dropped — feed value changed | {key}")
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Previous override merge failed: {e}", level="WARNING")
+        return events
+
+    def _log_previous_changes(self, events):
+        """Log every change in the feed's Previous between refreshes, so a
+        revision's arrival time (or the feed lagging it) is on record."""
+        try:
+            cached = cache.load(self.cache_key) or {}
+            old = {(e.get('title'), e.get('event_date', '')): e.get('previous')
+                   for e in ((cached.get('data') or {}).get('events') or [])}
+            for e in events:
+                k = (e.get('title'), e.get('event_date', ''))
+                if k in old and old[k] != e.get('previous'):
+                    pulse_logger.log(
+                        f"📝 EC previous changed | {k[0]} | {k[1]} | {old[k]} → {e.get('previous')}")
+        except Exception as ex:
+            pulse_logger.log(f"⚠️ Previous change log failed: {ex}", level="WARNING")
+
     def apply_manual_inputs(self, events):
         manual_inputs = manual_input_pipeline.get_inputs()
         for event in events:
@@ -1241,6 +1272,7 @@ class EconomicCalendarPipeline:
                         pulse_logger.log(f"⚠️ Speech trigger check failed: {e}", level="WARNING")
 
             events = self.apply_manual_inputs(events)
+            events = self.apply_previous_overrides(events)
             score = self.calculate_score(events)
             warnings = []
 
@@ -1260,6 +1292,7 @@ class EconomicCalendarPipeline:
                 'warnings': warnings,
                 'status': 'live'
             }
+            self._log_previous_changes(events)
             cache.save(self.cache_key, result_data)
             pulse_logger.log(f"✓ Economic Calendar updated | {len(events)} USD high/medium impact events | Score: {score}")
             return result_data

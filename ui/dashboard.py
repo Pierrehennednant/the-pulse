@@ -389,6 +389,70 @@ def reset_manual_input():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+def _find_cached_ec_event(ec_cached, event_title, event_date):
+    for event in ((ec_cached or {}).get('data') or {}).get('events', []):
+        if event.get('title') == event_title and (not event_date or event.get('event_date', '') == event_date):
+            return event
+    return None
+
+
+@app.route('/api/previous_override', methods=['POST'])
+@require_auth
+def previous_override():
+    """Display-only correction of an EC card's Previous (data revisions the
+    feed has not picked up). Never touches Actual, Expected or any score:
+    scoring reads event['previous'], which keeps the feed's value; this sets
+    previous_display / previous_override only. See utils/previous_override.py.
+    An empty previous_value clears the override."""
+    try:
+        data = request.get_json() or {}
+        event_title = data.get('event_title')
+        event_date = data.get('event_date', '')
+        value = data.get('previous_value')
+        clearing = isinstance(value, str) and value.strip() == ''
+        ok, err = _validate_manual_input(event_title, 'x' if clearing else value)
+        if not ok:
+            return jsonify({'error': err}), 400
+        if event_title == 'FOMC Statement':
+            return jsonify({'error': 'FOMC Statement is informational-only.'}), 400
+
+        from utils.cache import cache as _cache
+        ec_cached = _cache.load('economic_calendar')
+        match = _find_cached_ec_event(ec_cached, event_title, event_date)
+        if match is None:
+            return jsonify({'error': 'Event not on the current calendar'}), 404
+        key_date = match.get('event_date', '')
+
+        if clearing:
+            manual_input_pipeline.drop_previous_overrides(
+                [manual_input_pipeline.make_key(event_title, key_date)])
+            match.pop('previous_display', None)
+            match.pop('previous_override', None)
+            status = 'cleared'
+        else:
+            value = value.strip()
+            if not manual_input_pipeline.save_previous_override(
+                    event_title, key_date, value, match.get('previous')):
+                return jsonify({'error': 'Failed to save'}), 500
+            match['previous_display'] = value
+            match['previous_override'] = True
+            status = 'saved'
+        _cache.save('economic_calendar', ec_cached['data'])
+        pulse_logger.log(
+            f"📝 previous_override {status} | {event_title} | {key_date} | "
+            f"feed={match.get('previous')} | shown={match.get('previous_display', match.get('previous'))} | "
+            f"evt_score={match.get('evt_score')} | "
+            f"pillar_score={ec_cached['data'].get('pillar_score')}"
+        )
+        try:
+            _run_partial_refresh(f"previous_override | {event_title}")
+        except Exception as refresh_err:
+            pulse_logger.log(f"⚠️ previous_override partial refresh failed: {refresh_err}", level="WARNING")
+        return jsonify({'status': status, 'event': event_title})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/api/delete_ec_event', methods=['POST'])
 @require_auth
 def delete_ec_event():
