@@ -184,24 +184,6 @@
             animation: pulse 2s infinite;
         }
 
-        /* ── Overnight travel alarm banner (08:30–09:30 ET) ── */
-        /* Fixed at the viewport top, z-index above the lockdown overlay
-           (9999), so the banner shows on the lock screen too. display:none
-           when inactive, so it costs nothing the rest of the day. */
-        #travel-alarm-banner {
-            display: none;
-            position: fixed;
-            top: 0; left: 0; right: 0;
-            z-index: 10000;
-            padding: 12px 16px;
-            text-align: center;
-            font-size: 15px;
-            font-weight: 800;
-            letter-spacing: .3px;
-        }
-        #travel-alarm-banner.travel-alarm-red { background: #e74c3c; color: #fff; }
-        #travel-alarm-banner.travel-alarm-amber { background: #b7791f; color: #fff; }
-
         /* ── Overnight travel meter gauge ──
            Travel ONLY — no direction, no net move, no Pulse bias or
            scores — the same guardrail as the calendar, which is why one
@@ -355,7 +337,6 @@
         </div>
     </div>
 </div>
-<div id="travel-alarm-banner" role="alert"></div>
 <script>
     // Lockdown window: 4:00 PM → 8:00 AM ET on weekdays; all weekend —
     // Friday 4:00 PM straight through to Monday 8:00 AM ET. Visual cover
@@ -1200,24 +1181,8 @@
         return mins >= TRAVEL_POLL_START_MIN && mins <= TRAVEL_POLL_END_MIN;
     }
 
-    function _travelAlarmShow(pct, level) {
-        const el = document.getElementById('travel-alarm-banner');
-        if (!el) return;
-        if (level === 'red') {
-            el.className = 'travel-alarm-red';
-            el.textContent = '🔴 OVERNIGHT TRAVEL ' + pct.toFixed(1) + '% — LOCKED — DON\u2019T LOOK';
-            el.style.display = 'block';
-        } else if (level === 'amber') {
-            el.className = 'travel-alarm-amber';
-            el.textContent = '🟠 OVERNIGHT TRAVEL ' + pct.toFixed(1) + '% — approaching the 2% lock line';
-            el.style.display = 'block';
-        } else {
-            el.style.display = 'none';
-        }
-    }
-
     async function travelAlarmCheck() {
-        if (!_travelAlarmInWindow()) { _travelAlarmShow(null, 'off'); return; }
+        if (!_travelAlarmInWindow()) return;
         let pct = null, today = null;
         try {
             const resp = await fetch('/api/calendar');
@@ -1226,25 +1191,20 @@
             pct = (cal && typeof cal.today_travel_pct === 'number') ? cal.today_travel_pct : null;
             today = cal && cal.today;
         } catch (e) { return; }
-        if (pct == null) { _travelAlarmShow(null, 'off'); return; }
+        if (pct == null) return;
         _travelAlarmLastPct = pct; _travelAlarmLastToday = today;
-        // The banner sits above the lockdown overlay, so it shows on the
-        // lock screen too. Sound still waits for the overlay to lift — the
-        // ring is held as pending, not lost.
+        // The red/amber banner was removed (Pierre, 2026-12-16: too loud —
+        // the meter gauge already shows the number). The ring is unchanged:
+        // sound waits for the overlay to lift — held as pending, not lost.
         const overlay = document.getElementById('lockdown-overlay');
         const locked = !!(overlay && overlay.style.display === 'flex');
         if (pct >= TRAVEL_LOCK_PCT) {
-            _travelAlarmShow(pct, 'red');
             if (today && !_travelAlarmAlreadyRung(today)) {
                 // Ring now if sound is live; otherwise hold it — the next
                 // click, or the next poll, retries while still in the window.
                 if (locked) _travelAlarmPending = true;
                 else if (!_travelAlarmRing(today)) _travelAlarmPending = true;
             }
-        } else if (pct >= TRAVEL_WARN_PCT) {
-            _travelAlarmShow(pct, 'amber');
-        } else {
-            _travelAlarmShow(null, 'off');
         }
     }
 
