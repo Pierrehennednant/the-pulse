@@ -566,15 +566,16 @@
                 (e.result || '').toUpperCase();
             const impactClass = valClass(impliedImpact);
             const eventId = e.title.replace(/[^a-zA-Z0-9]/g, '_');
+            const canEditPrev = !isSpeech && e.title !== 'FOMC Statement';
 
             html += `<div class="flag-item">
                 <div class="flag-title">${e.title}</div>
                 <div class="flag-meta">
                     <span class="flag-status ${statusClass}">${scoreLabel}</span>
                     <span class="flag-source">${e.time_est}</span>
-                    ${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="margin-left:auto;background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Remove from today's calendar">✕</button>` : ''}
+                    ${(canEditPrev || isPending || isSpeech) ? `<span style="margin-left:auto;display:flex;align-items:center;gap:12px">${canEditPrev ? `<button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Correct a revised Previous (display only — never changes the score)" aria-label="Edit Previous">edit</button>` : ''}${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Remove from today's calendar">✕</button>` : ''}</span>` : ''}
                 </div>
-                <div class="data-row"><span class="data-label">Previous</span><span class="data-value">${e.previous_display || e.previous}${e.previous_override ? ` <span title="Edited by hand — the feed shows ${e.previous}" style="color:#f39c12">✎</span>` : ''}${(!isSpeech && e.title !== 'FOMC Statement') ? ` <button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" title="Correct a revised Previous (display only — never changes the score)" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:0 6px;font-size:10px;cursor:pointer;line-height:1.6">edit</button>` : ''}</span></div>
+                <div class="data-row"><span class="data-label">Previous</span><span class="data-value">${e.previous_display || e.previous}${e.previous_override ? ` <span title="Edited by hand — the feed shows ${e.previous}" style="color:#f39c12">✎</span>` : ''}</span></div>
                 ${isRateDecision
                     ? `<div class="data-row"><span class="data-label">Priced Action</span><span class="data-value">${e.priced_action || 'Not yet entered'}</span></div>`
                     : `<div class="data-row"><span class="data-label">Expected</span><span class="data-value">${e.forecast}</span></div>`}
