@@ -228,7 +228,7 @@
         }
         .travel-meter .tm-status { margin-top: 5px; font-size: 11.5px; color: #b0c4d8; }
 
-        /* ── Lockdown overlay (display-only, 4:00 PM → 8:00 AM ET) ── */
+        /* ── Lockdown overlay (display-only, 4:00 PM → 8:00 AM ET; Friday 6:00 PM) ── */
         #lockdown-overlay {
             display: none;
             position: fixed; inset: 0; z-index: 9999;
@@ -338,13 +338,24 @@
     </div>
 </div>
 <script>
-    // Lockdown window: 4:00 PM → 8:00 AM ET on weekdays; all weekend —
-    // Friday 4:00 PM straight through to Monday 8:00 AM ET. Visual cover
-    // only — the dashboard's own data refresh keeps running underneath it.
-    // The overlay copy follows the active lock PERIOD, derived from the
-    // same weekday/hour facts as the window itself: the weekend lock runs
-    // Friday 4:00 PM → Monday 8:00 AM; any other locked moment is a
-    // weekday-night lock that lifts the next morning at 8:00 AM.
+    // Lockdown window: Mon–Thu 4:00 PM → 8:00 AM ET; Friday 6:00 PM (not
+    // 4:00 PM — the COT report posts Fridays 3:30 PM ET and Pierre needs the
+    // gap to check it against the Pulse) straight through the weekend to
+    // Monday 8:00 AM ET. Visual cover only — the dashboard's own data
+    // refresh keeps running underneath it. The overlay copy follows the
+    // active lock PERIOD, derived from the same weekday/hour facts as the
+    // window itself: the weekend lock runs Friday 6:00 PM → Monday 8:00 AM;
+    // any other locked moment is a weekday-night lock (including Friday
+    // before 8:00 AM, which is Thursday night's) that lifts at 8:00 AM.
+    var LOCK_FROM_HOUR = 16, FRIDAY_LOCK_FROM_HOUR = 18, UNLOCK_HOUR = 8;
+    function pulseLockState(wd, h) {
+        var weekend = (wd === 'Sat' || wd === 'Sun');
+        var from = (wd === 'Fri') ? FRIDAY_LOCK_FROM_HOUR : LOCK_FROM_HOUR;
+        return {
+            locked: weekend || h >= from || h < UNLOCK_HOUR,
+            weekendLock: weekend || (wd === 'Fri' && h >= FRIDAY_LOCK_FROM_HOUR) || (wd === 'Mon' && h < UNLOCK_HOUR)
+        };
+    }
     function pulseLockdownCheck() {
         var parts = new Intl.DateTimeFormat('en-US', {
             timeZone: 'America/New_York', hour: 'numeric', hour12: false,
@@ -355,9 +366,8 @@
             if (parts[i].type === 'hour') h = parseInt(parts[i].value, 10) % 24;
             if (parts[i].type === 'weekday') wd = parts[i].value;
         }
-        var weekend = (wd === 'Sat' || wd === 'Sun');
-        var locked = weekend || (h >= 16 || h < 8);
-        var weekendLock = weekend || (wd === 'Fri' && h >= 16) || (wd === 'Mon' && h < 8);
+        var state = pulseLockState(wd, h);
+        var locked = state.locked, weekendLock = state.weekendLock;
         if (locked) {
             document.getElementById('lock-label').textContent =
                 weekendLock ? 'LOCKED FOR THE WEEKEND' : 'LOCKED FOR THE NIGHT';
