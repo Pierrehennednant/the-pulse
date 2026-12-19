@@ -192,6 +192,29 @@ def api_latest():
     latest = snapshot_generator.get_latest()
     return jsonify(latest)
 
+@app.route('/api/call-log')
+@require_auth
+def api_call_log():
+    """The permanent morning call log (JSON lines), for grading Pulse calls
+    against the journal. Optional ?days=N keeps only the last N days."""
+    path = snapshot_generator.call_log_file
+    if not os.path.exists(path):
+        return app.response_class('', mimetype='application/x-ndjson')
+    with open(path, 'r') as f:
+        lines = f.readlines()
+    days = request.args.get('days', type=int)
+    if days and days > 0:
+        cutoff = (datetime.now(pytz.timezone(TIMEZONE)) - timedelta(days=days)).date().isoformat()
+        kept = []
+        for ln in lines:
+            try:
+                if str(json.loads(ln).get('ts', ''))[:10] >= cutoff:
+                    kept.append(ln)
+            except Exception:
+                continue
+        lines = kept
+    return app.response_class(''.join(lines), mimetype='application/x-ndjson')
+
 @app.route('/api/snapshot/<snapshot_id>')
 @require_auth
 def api_snapshot(snapshot_id):
