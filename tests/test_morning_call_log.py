@@ -1,7 +1,8 @@
-"""Morning call log: one line per snapshot on weekdays 8:00-11:00 AM ET,
-nothing outside it, and a failed append never breaks the snapshot. Runs
-with no installed deps and a temp dir in place of /data (stubs only)."""
-import importlib.util, json, pathlib, sys, tempfile, types
+"""Morning call log: weekdays 8:00-11:00 AM ET only; the first snapshot of
+the morning, then a line only when the call changes; no duplicate after a
+restart; a failed append never breaks the snapshot. Runs with no installed
+deps and a temp dir in place of /data (stubs only)."""
+import copy, importlib.util, json, pathlib, sys, tempfile, types
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -46,38 +47,59 @@ def check(name, cond):
     fail += not cond
     print(('PASS' if cond else 'FAIL'), name)
 
-def save_at(dt):
+def save_at(dt, b=None, g=None):
     class FakeDT(datetime):
         @classmethod
         def now(cls, tz=None):
             return dt
     sg.datetime = FakeDT
-    return gen.save(bias, formatted)
+    return (g or gen).save(b or bias, formatted)
 
 def lines():
     return log_file.read_text().splitlines() if log_file.exists() else []
 
 save_at(datetime(2026, 12, 14, 7, 59, tzinfo=ET))   # Mon 7:59, before window
 check('nothing logged before 8:00', len(lines()) == 0)
-sid = save_at(datetime(2026, 12, 14, 9, 24, tzinfo=ET))   # Mon 9:24, in window
+sid = save_at(datetime(2026, 12, 14, 9, 24, tzinfo=ET))   # Mon 9:24, first of day
 check('one line at 9:24', len(lines()) == 1)
 e = json.loads(lines()[0])
+check('first line marked first_of_day', e['reason'] == 'first_of_day')
 check('line has the call', e['bias'] == 'Bearish' and e['confidence'] == 59 and e['final_score'] == -0.731)
 check('line has the snapshot id', e['snapshot_id'] == sid)
 check('line has pillar inputs', e['pillars']['economic_calendar']['score'] == 0.0
       and e['pillars']['institutional']['override_excluded'] is True)
 check('line has week settings', e['bias_threshold'] == 0.33 and e['ec_weight'] == 30
       and e['red_folder_days'] == 2)
-save_at(datetime(2026, 12, 14, 11, 0, tzinfo=ET))   # Mon 11:00, window closed
-check('nothing logged at 11:00', len(lines()) == 1)
-save_at(datetime(2026, 12, 19, 9, 30, tzinfo=ET))   # Saturday
-check('nothing logged on a weekend', len(lines()) == 1)
-save_at(datetime(2026, 12, 15, 10, 59, tzinfo=ET))  # Tue 10:59
-check('appends, never rewrites', len(lines()) == 2)
+
+save_at(datetime(2026, 12, 14, 9, 29, tzinfo=ET))   # same call 5 min later
+check('unchanged call writes nothing', len(lines()) == 1)
+
+b2 = copy.deepcopy(bias); b2['confidence'] = 56
+save_at(datetime(2026, 12, 14, 9, 34, tzinfo=ET), b2)
+check('changed confidence writes a line', len(lines()) == 2
+      and json.loads(lines()[-1])['reason'] == 'changed')
+
+b3 = copy.deepcopy(b2); b3['pillar_contributions']['economic_calendar']['status'] = 'stale'
+save_at(datetime(2026, 12, 14, 9, 39, tzinfo=ET), b3)
+check('changed pillar status writes a line', len(lines()) == 3)
+
+save_at(datetime(2026, 12, 14, 11, 0, tzinfo=ET), b2)   # Mon 11:00, window closed
+check('nothing logged at 11:00', len(lines()) == 3)
+save_at(datetime(2026, 12, 19, 9, 30, tzinfo=ET), b2)   # Saturday
+check('nothing logged on a weekend', len(lines()) == 3)
+
+save_at(datetime(2026, 12, 15, 8, 0, tzinfo=ET), b3)    # Tue, same call as Mon close
+check('new day always writes its first line', len(lines()) == 4
+      and json.loads(lines()[-1])['reason'] == 'first_of_day')
+
+gen2 = sg.SnapshotGenerator(snapshot_dir=str(tmp / 'snapshots'), call_log_file=str(log_file))
+save_at(datetime(2026, 12, 15, 8, 5, tzinfo=ET), b3, gen2)   # restart, same call
+check('restart does not duplicate the last line', len(lines()) == 4)
 
 gen.call_log_file = str(tmp / 'missing_dir' / 'x.jsonl')
+gen._last_call = None
 try:
-    sid2 = save_at(datetime(2026, 12, 15, 9, 0, tzinfo=ET))
+    sid2 = save_at(datetime(2026, 12, 16, 9, 0, tzinfo=ET))
     ok = bool(sid2) and any('Call log append failed' in m for m in logs)
 except Exception:
     ok = False
