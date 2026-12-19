@@ -783,12 +783,22 @@ class ProbabilityCalendar:
 
     def _pulse_confidence(self):
         """Latest snapshot confidence — used ONLY against the 55% gate,
-        internally. Never rendered (see module guardrail)."""
+        internally. Never rendered (see module guardrail).
+
+        Only a Bullish or Bearish call can cross the gate. A Neutral read's
+        confidence measures agreement on Neutral, not the strength of a
+        call, so it counts as 0 (under the gate)."""
         try:
             from processors.snapshot_generator import snapshot_generator
             latest = snapshot_generator.get_latest()
             if latest:
-                return (latest.get("bias") or {}).get("confidence")
+                bias = latest.get("bias") or {}
+                conf = bias.get("confidence")
+                if conf is None:
+                    return None
+                if bias.get("bias") not in ("Bullish", "Bearish"):
+                    return 0
+                return conf
         except Exception:
             pass
         return None
@@ -1354,9 +1364,9 @@ class ProbabilityCalendar:
                     and pulse_conf < 55:
                 summer_out = True
                 summer_reason = ("Under the summer plan the Pulse reads "
-                                 "Neutral this morning, with confidence "
-                                 "under the 55% gate — and the locked "
-                                 "rule ignores a Neutral day entirely")
+                                 "Neutral this morning, with no Bullish or "
+                                 "Bearish call over the 55% gate — and the "
+                                 "locked rule ignores a Neutral day entirely")
 
         # ── Markers (noted, never scored) ──
         marker_fired = False

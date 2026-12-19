@@ -892,7 +892,11 @@
         const bullCount = signals.filter(s => s === 'bullish').length;
         const bearCount = signals.filter(s => s === 'bearish').length;
         const neutCount = signals.filter(s => s === 'neutral').length;
-        document.getElementById('confidence-text').textContent = `🟢 ${bullCount} · 🔴 ${bearCount} · 🟡 ${neutCount} — ${bias.confidence || 0}% confidence`;
+        // Neutral has no directional call: its number is agreement on Neutral
+        // (or a call too weak to stand), not conviction, so it isn't shown as one.
+        const _isCall = bias.bias === 'Bullish' || bias.bias === 'Bearish';
+        const _confText = _isCall ? `${bias.confidence || 0}% confidence` : 'no directional call';
+        document.getElementById('confidence-text').textContent = `🟢 ${bullCount} · 🔴 ${bearCount} · 🟡 ${neutCount} — ${_confText}`;
 
         // Trading directive
         const directive = document.getElementById('trading-directive');

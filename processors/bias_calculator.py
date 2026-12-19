@@ -230,6 +230,16 @@ class BiasCalculator:
             bias = 'Neutral'
             bias_emoji = '🟡'
 
+        # A Neutral reading has no directional call. Its confidence number
+        # measures how much pillar weight agrees on Neutral (or, after the
+        # low-conviction override, a call too weak to stand), never the
+        # strength of a call. The number is kept as-is for the gauge and the
+        # snapshot; only the label changes, so no reader (dashboard, logs,
+        # weekly summary, the calendar's 55% gate) takes it for conviction.
+        if bias == 'Neutral' and active_pillars > 0:
+            confidence_label = 'No Directional Call'
+            confidence_color = 'gray'
+
         # Trading Directive — confidence-based only
         if low_conviction_override:
             directive = "🟡 Very low edge — don't force anything."
