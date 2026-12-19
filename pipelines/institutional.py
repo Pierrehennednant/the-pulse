@@ -1,7 +1,7 @@
 import json
 import re
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import pytz
 from config import TIMEZONE
 from utils.file_lock import atomic_write_json
@@ -17,6 +17,10 @@ _LATE_RECHECK_MINUTES = 60  # late-release re-check interval: one CFTC call per 
 # sections the scrape matched first (S&P 500 Consolidated 13874+, NASDAQ-100 Consolidated 20974+).
 _COT_API_URL = "https://publicreporting.cftc.gov/resource/gpe5-46if.json"
 _COT_API_CODES = {'S&P 500': '13874+', 'NASDAQ': '20974+'}
+# CFTC release 9336-26 (Dec 14, 2026): from Wed Dec 16, 2026 the COT is semiweekly.
+# Monday positions publish Wednesday and Wednesday positions publish Friday, both
+# 3:30 PM ET (as-of = release day - 2). Before that: Friday release, Tuesday as-of.
+_SEMIWEEKLY_START = date(2026, 12, 16)
 _REPORT_DATE_RE = re.compile(r'Positions\s+as\s+of\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})', re.IGNORECASE)
 
 class InstitutionalPipeline:
@@ -173,9 +177,13 @@ class InstitutionalPipeline:
             if not isinstance(rows, list) or not rows:
                 self._log_bad_response(response, "API empty")
                 raise ValueError("CFTC API returned no rows")
-            latest = max(str(r.get('report_date_as_yyyy_mm_dd', '')) for r in rows)
+            dates = sorted({str(r.get('report_date_as_yyyy_mm_dd', '')) for r in rows}, reverse=True)
+            latest = dates[0]
+            prior = dates[1] if len(dates) > 1 else None
             by_code = {r.get('cftc_contract_market_code'): r for r in rows
                        if str(r.get('report_date_as_yyyy_mm_dd', '')) == latest}
+            prior_by_code = {r.get('cftc_contract_market_code'): r for r in rows
+                             if prior and str(r.get('report_date_as_yyyy_mm_dd', '')) == prior}
             out = {}
             for instrument, code in _COT_API_CODES.items():
                 r = by_code.get(code)
@@ -189,7 +197,18 @@ class InstitutionalPipeline:
                     'leveraged_long': int(float(r['lev_money_positions_long'])),
                     'leveraged_short': int(float(r['lev_money_positions_short'])),
                 }
-                out[instrument] = self._build_positions(positions, instrument)
+                built = self._build_positions(positions, instrument)
+                pr = prior_by_code.get(code)
+                if built and pr:
+                    # Net of the previous CFTC report, so the change is report-over-report
+                    # no matter how often the same report is re-fetched.
+                    try:
+                        built['api_prev_net'] = (
+                            int(float(pr['asset_mgr_positions_long'])) + int(float(pr['lev_money_positions_long']))
+                            - int(float(pr['asset_mgr_positions_short'])) - int(float(pr['lev_money_positions_short'])))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                out[instrument] = built
             report_date = latest[:10] if re.match(r'\d{4}-\d{2}-\d{2}', latest) else None
             if out['NASDAQ'] is None and out['S&P 500'] is None:
                 return None, None, None
@@ -225,19 +244,30 @@ class InstitutionalPipeline:
             error_handler.handle(e, "COT Fetcher")
             return None, None
 
+    def _scheduled_as_of(self, day):
+        """As-of date of the COT released on `day` (a date), or None if `day` is not a
+        scheduled release day. Semiweekly from _SEMIWEEKLY_START (Wed and Fri, as-of
+        = day - 2); before it, Friday only with a Tuesday as-of (day - 3)."""
+        if day >= _SEMIWEEKLY_START:
+            return day - timedelta(days=2) if day.weekday() in (2, 4) else None
+        return day - timedelta(days=3) if day.weekday() == 4 else None
+
     def _latest_release(self, now):
-        """Most recent scheduled release at or before `now`: (Friday 3:30 PM ET datetime,
-        expected Tuesday as-of date). Pure schedule — no holiday assumptions; a delayed
+        """Most recent scheduled release at or before `now`: (release-day 3:30 PM ET
+        datetime, expected as-of date). Pure schedule — no holiday assumptions; a delayed
         release simply fails the report-date match below and stays stale."""
-        days_back = (now.weekday() - 4) % 7
-        friday = now - timedelta(days=days_back)
-        release = friday.replace(hour=15, minute=30, second=0, microsecond=0)
-        if release > now:
-            release = release - timedelta(days=7)
-        return release, (release - timedelta(days=3)).date()
+        for days_back in range(8):
+            day = now - timedelta(days=days_back)
+            as_of = self._scheduled_as_of(day.date())
+            if as_of is None:
+                continue
+            release = day.replace(hour=15, minute=30, second=0, microsecond=0)
+            if release <= now:
+                return release, as_of
+        raise ValueError("no scheduled COT release in the last 8 days")
 
     def _cache_confirmed_newest(self, existing, now):
-        """True only if the cached report date equals the expected latest Tuesday as-of
+        """True only if the cached report date equals the expected latest as-of
         date AND the data was fetched after that release. Caches without a parsed
         report_date (pre-fix) are never confirmed."""
         try:
@@ -286,7 +316,7 @@ class InstitutionalPipeline:
 
     def _late_release_due(self, existing, now):
         """Late-release guard: (due, expected_iso). The cached report is older than the
-        expected latest Tuesday as-of date (holiday, shutdown, late Friday, any weekday),
+        expected latest as-of date (Wednesday release, holiday, shutdown, late Friday, any weekday),
         so re-check CFTC at most once per _LATE_RECHECK_MINUTES until it lands. Stops by
         itself: once report_date reaches the expected date, nothing is behind. Caches
         without a parsed report_date (pre-fix) never trigger it."""
@@ -388,23 +418,21 @@ class InstitutionalPipeline:
                 pulse_logger.log(f"⏳ Institutional — CFTC still on {_got} (expected {late_expected}), next re-check in ~{_LATE_RECHECK_MINUTES} min")
                 return existing
 
-            prev_nq_net = None
-            prev_es_net = None
-            if existing:
-                prev_nq = existing.get('nq_futures', {})
-                prev_es = existing.get('es_futures', {})
-                prev_nq_net = prev_nq.get('combined_net')
-                prev_es_net = prev_es.get('combined_net')
-
-            if nq_data and prev_nq_net is not None:
-                nq_data['prev_net'] = prev_nq_net
-                nq_data['wow_change'] = nq_data['combined_net'] - prev_nq_net
-                nq_data['wow_direction'] = 'increasing' if nq_data['wow_change'] > 0 else 'decreasing'
-
-            if es_data and prev_es_net is not None:
-                es_data['prev_net'] = prev_es_net
-                es_data['wow_change'] = es_data['combined_net'] - prev_es_net
-                es_data['wow_direction'] = 'increasing' if es_data['wow_change'] > 0 else 'decreasing'
+            # Previous net = the prior CFTC report, never an earlier fetch of the same
+            # report (Friday re-fetches every cycle, which zeroed the change after one
+            # cycle). The API supplies the prior report; the cache is the fallback.
+            same_report = bool(existing and _got and existing.get('report_date') == _got)
+            for data, key in ((nq_data, 'nq_futures'), (es_data, 'es_futures')):
+                if not data:
+                    continue
+                prev_net = data.pop('api_prev_net', None)
+                if prev_net is None and existing:
+                    cached = existing.get(key) or {}
+                    prev_net = cached.get('prev_net') if same_report else cached.get('combined_net')
+                if prev_net is not None:
+                    data['prev_net'] = prev_net
+                    data['wow_change'] = data['combined_net'] - prev_net
+                    data['wow_direction'] = 'increasing' if data['wow_change'] > 0 else 'decreasing'
 
             scores = []
             if nq_data and nq_data.get('score'):
@@ -420,8 +448,8 @@ class InstitutionalPipeline:
                 'nq_futures': nq_data or {'direction': 'unknown', 'score': 0},
                 'es_futures': es_data or {'direction': 'unknown', 'score': 0},
                 'pillar_score': pillar_score,
-                'update_frequency': 'Weekly (Fridays)',
-                'next_update': 'Next Friday',
+                'update_frequency': 'Twice weekly (Wed & Fri 3:30 PM ET)',
+                'next_update': 'Next Wednesday or Friday',
                 'status': 'live',
                 'cot_last_check': now.isoformat()
             }
