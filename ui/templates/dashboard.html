@@ -447,7 +447,7 @@
             <div class="pillar-title">🏦 Institutional Positioning</div>
             <div class="pillar-score" id="inst-score-badge">--</div>
         </div>
-        <div class="pillar-weight" id="weight-inst">Weight: 12% | COT Report (Updates Fridays)</div>
+        <div class="pillar-weight" id="weight-inst">Weight: 12% | COT Report</div>
         <div id="inst-content">Loading...</div>
     </div>
     <div class="pillar-card" id="card-macro">
@@ -654,22 +654,30 @@
         const nq = data.nq_futures || {};
         const es = data.es_futures || {};
 
-        const wowArrow = (change) => {
-            if (change === undefined || change === null || change === 0) return '';
-            return change > 0 ? ' <span style="color:#2ecc71">▲</span>' : ' <span style="color:#e74c3c">▼</span>';
-        };
-
-        const wowText = (change) => {
+        const deltaPill = (change) => {
             if (change === undefined || change === null || change === 0) return '';
             const abs = Math.abs(change).toLocaleString();
-            return `<span style="font-size:11px;color:#7a8fa8"> (${change > 0 ? '+' : '-'}${abs} WoW)</span>`;
+            const up = change > 0;
+            const fg = up ? '#2ecc71' : '#e74c3c';
+            const bg = up ? 'rgba(46,204,113,0.14)' : 'rgba(231,76,60,0.14)';
+            return `<span style="display:inline-block;margin-top:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;color:${fg};background:${bg}">${up ? '▲ +' : '▼ −'}${abs} this week</span>`;
         };
+
+        const netRow = (label, d) => `
+            <div class="data-row" style="align-items:flex-start">
+                <span class="data-label">${label}</span>
+                <span style="text-align:right">
+                    <span class="data-value" style="font-variant-numeric:tabular-nums">${(d.combined_net || 0).toLocaleString()}</span>
+                    <span style="font-size:11px;color:#7a8fa8"> ${d.net_pct || 0}% of OI</span>
+                    <br>${deltaPill(d.wow_change)}
+                </span>
+            </div>`;
 
         html += `
             <div class="data-row"><span class="data-label">NQ Direction</span><span class="data-value ${valClass(nq.direction)}">${(nq.direction || 'N/A').toUpperCase()}</span></div>
-            <div class="data-row"><span class="data-label">NQ Net Position</span><span class="data-value">${(nq.combined_net || 0).toLocaleString()} (${nq.net_pct || 0}%)${wowArrow(nq.wow_change)}${wowText(nq.wow_change)}</span></div>
+            ${netRow('NQ Net Position', nq)}
             <div class="data-row"><span class="data-label">ES Direction</span><span class="data-value ${valClass(es.direction)}">${(es.direction || 'N/A').toUpperCase()}</span></div>
-            <div class="data-row"><span class="data-label">ES Net Position</span><span class="data-value">${(es.combined_net || 0).toLocaleString()} (${es.net_pct || 0}%)${wowArrow(es.wow_change)}${wowText(es.wow_change)}</span></div>
+            ${netRow('ES Net Position', es)}
             <div class="data-row"><span class="data-label">Updates</span><span class="data-value" style="color:#7a8fa8">${data.update_frequency || 'Weekly'}</span></div>`;
         return html;
     }
@@ -942,7 +950,7 @@
         const macroW = pc.macro_sentiment && pc.macro_sentiment.base_weight != null ? Math.round(pc.macro_sentiment.base_weight) : 20;
         const geoW = pc.geopolitical && pc.geopolitical.base_weight != null ? Math.round(pc.geopolitical.base_weight) : 25;
         document.getElementById('weight-econ').textContent = `Weight: ${econW}% | Red Folder Events Only`;
-        document.getElementById('weight-inst').textContent = `Weight: ${instW}% | COT Report (Updates Fridays)`;
+        document.getElementById('weight-inst').textContent = `Weight: ${instW}% | COT Report`;
         document.getElementById('weight-macro').textContent = `Weight: ${macroW}% | VIX · VXN · Fear & Greed`;
         document.getElementById('weight-geo').textContent = `Weight: ${geoW}% | Real-time via TheNewsAPI · Updates every 3min`;
         // Quiet week: show Prop Firm's reduced EC weight on the EC pillar card
