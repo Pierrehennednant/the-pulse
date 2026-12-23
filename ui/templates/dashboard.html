@@ -138,6 +138,18 @@
         .status-awaiting { background: #1a1a3a; color: #7a8fff; }
         .status-resolved { background: #1a3a1a; color: #2ecc71; }
         .flag-source { font-size: 11px; color: #4a5a70; }
+        .ec-cat {
+            font-size: 10px;
+            padding: 1px 7px;
+            border-radius: 20px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            margin-left: 8px;
+            vertical-align: middle;
+            background: #16233a;
+            color: #8fb3e8;
+            border: 1px solid #2a4a7a;
+        }
         .flag-link { font-size: 11px; color: #4a9eff; text-decoration: none; }
         .flag-link:hover { text-decoration: underline; }
         .data-row {
@@ -513,6 +525,19 @@
         }[s] || '';
     }
 
+    // Category label for each red-folder release (display only — never
+    // affects scoring). Files the print under its regime role at a glance:
+    // INFLATION = Fed path, JOBS, GROWTH, CONSUMER, FED = the Fed itself.
+    function ecCategory(title) {
+        const t = (title || '').toLowerCase();
+        if (/fomc|federal funds|fed chair|powell|monetary policy/.test(t)) return 'FED';
+        if (/pce|cpi|ppi|inflation|price index/.test(t)) return 'INFLATION';
+        if (/payroll|unemployment|jobless|adp|employment|claims/.test(t)) return 'JOBS';
+        if (/retail sales|consumer|personal spending|personal income/.test(t)) return 'CONSUMER';
+        if (/gdp|ism|pmi|industrial production|durable goods|factory orders|housing|home sales|building permits/.test(t)) return 'GROWTH';
+        return '';
+    }
+
     function renderEconomic(data) {
         if (!data) return '<div class="stale-warning">⚠️ Data unavailable</div>';
         let html = '';
@@ -560,7 +585,7 @@
             const canEditPrev = !isSpeech && e.title !== 'FOMC Statement';
 
             html += `<div class="flag-item">
-                <div class="flag-title">${e.title}</div>
+                <div class="flag-title">${e.title}${ecCategory(e.title) ? `<span class="ec-cat">${ecCategory(e.title)}</span>` : ''}</div>
                 <div class="flag-meta">
                     <span class="flag-status ${statusClass}">${scoreLabel}</span>
                     <span class="flag-source">${e.time_est}</span>
