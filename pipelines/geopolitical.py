@@ -1318,7 +1318,7 @@ _EVENT_PAIR_FAMILIES = (
 # A different status is a different fact: both headlines must carry the same set.
 _EVENT_PAIR_STATUS = (
     ('relax', r'lift\w*|eas(?:e|es|ed|ing)|waiv\w*|suspend\w*|remov\w*|relief'),
-    ('broken', r'collaps\w*|break(?:s|ing)?(?: down)?|broke|broken|violat\w*|resum\w*|'
+    ('broken', r'collaps\w*|break(?:s|ing)?(?: down)?|broke|broken|violat\w*|resum\w*|expir\w*|'
                r'end(?:s|ed|ing)? (?:the |a |its )?(?:ceasefire|cease-fire|truce)|(?:ceasefire|cease-fire|truce) end(?:s|ed)'),
     ('rejected', r'reject\w*|refus\w*|snub\w*'),
     ('called_off', r'cancel\w*|scrap\w*|delay\w*|postpon\w*'),
@@ -1348,7 +1348,11 @@ def _event_pair_parts(headline):
     actors = set(_event_actor_hits(t))
     if re.search(r'\bxi\b', t):
         actors.add('china')
-    status = frozenset(n for n, rx in _EVENT_PAIR_STATUS_RES if rx.search(t))
+    # A side clause about something else ("... truce as Trump weighs chip
+    # curbs") says nothing about this act's status.
+    own = ' '.join(c for n, c in enumerate(re.split(r'\b(?:as|while|amid)\b', t))
+                   if n == 0 or family_rx.search(c))
+    status = frozenset(n for n, rx in _EVENT_PAIR_STATUS_RES if rx.search(own))
     rest = family_rx.sub(' ', t)
     for _, rx in _EVENT_ACTOR_RES + _EVENT_PAIR_STATUS_RES:
         rest = rx.sub(' ', rest)
