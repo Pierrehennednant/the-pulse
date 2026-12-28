@@ -41,6 +41,10 @@ CHANGED = (
     ("Cuba retaliates after U.S. strike", "U.S. launches military strike on Cuba"),
 )
 SAME_STORY = (
+    ("Trump extends China trade truce by 6 months as he weighs chip export curbs",
+     "U.S. and China extend trade truce by 6 months"),
+    ("Russia resumes strikes on Ukraine as holiday truce ends",
+     "Russia launches new attack on Ukraine as Christmas ceasefire expires"),
     ("U.S. strikes Cuban drone and missile sites, Trump says", "U.S. launches military strike on Cuba"),
     ("Trump says he will sign chips export control bill", "Trump tells NBC News he won't veto chip export controls bill"),
     ("Trump says he won't sign chip export bill", "In a reversal, Trump says he will not sign export control bill"),
