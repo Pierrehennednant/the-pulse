@@ -1277,6 +1277,97 @@ def _event_identity_of(ident):
     return rebuilt
 
 
+# Overlap floor for a same-strike pair (_event_same_strike_pair), whose
+# attacker + target + act + day already agree.
+EVENT_STRIKE_PAIR_MIN_OVERLAP = 0.30
+
+
+def _event_same_strike_pair(a, b):
+    """True when two identities are the same strike by headline: both kinetic
+    'attack' items, both headlines name the same two or more actors (attacker
+    + target), action days within EVENT_SAME_ACTION_DAY_WINDOW, and the
+    headlines do not name two different places. Wording-independent: names in
+    the article body (outlets, officials, towns) can't split one strike."""
+    if not (a.get('kinetic') and b.get('kinetic')
+            and 'attack' in (a.get('kinds') or []) and 'attack' in (b.get('kinds') or [])):
+        return False
+    ah, bh = set(a.get('hl_actors') or []), set(b.get('hl_actors') or [])
+    if len(ah) < 2 or ah != bh:
+        return False
+    try:
+        days = abs((datetime.strptime(a['event_date'], '%Y-%m-%d')
+                    - datetime.strptime(b['event_date'], '%Y-%m-%d')).days)
+    except Exception:
+        return False
+    if days > EVENT_SAME_ACTION_DAY_WINDOW:
+        return False
+    ap, bp = set(a.get('hl_objects') or []), set(b.get('hl_objects') or [])
+    return not (ap and bp and not ap & bp)
+
+
+# A headline that says this is ANOTHER act, not a rewrite of the first one.
+_EVENT_WAVE_RE = re.compile(
+    r"\b(?:(second|third|fourth|fifth)|new|another|fresh|further|additional|more|renewed)\s+"
+    r"(?:(?:wave|round|barrage|series|set|night|day)\s+of\s+)?(?:[a-z'\-]+\s+){0,2}?"
+    r"(?:air\s?strikes?|strikes?|attacks?|bombings?|bombardment|raids?|barrage|wave)\b"
+    r"|\b(?:strikes?|attacks?|bombs|hits)\b[^.;:]{0,40}\bagain\b", re.I)
+_EVENT_WAVE_NOT_RE = re.compile(
+    r"\b(?:no|not|without|threat\w*|warn\w*|vow\w*|may|might|could|would|weigh\w*|consider\w*|plan\w*|"
+    r"fears?|possible|potential|rules? out)\b", re.I)
+_EVENT_RETALIATION_RE = re.compile(
+    r"\bretaliat\w*|\b(?:strikes?|hits?|fires?|fights?) back\b|\bresponds? with\b|\bcounter-?(?:strike|attack)s?\b", re.I)
+
+
+def _event_wave(headline):
+    """'second'/'third'... or 'new' when the headline reports another wave of
+    strikes; None otherwise (threats and denials of more strikes excluded)."""
+    m = _EVENT_WAVE_RE.search(headline or '')
+    if not m or _EVENT_WAVE_NOT_RE.search((headline or '')[:m.end()]):
+        return None
+    return (m.group(1) or 'new').lower()
+
+
+def _event_lead_actor(headline):
+    """Actor named first in the headline (who acts), or None."""
+    t = _event_norm_text(headline)
+    hits = [(m.start(), name) for name, rx in _EVENT_ACTOR_RES for m in [rx.search(t)] if m]
+    return min(hits)[1] if hits else None
+
+
+def _event_escalation(headline, row):
+    """Reason string when the headline escalates the strike event on `row`
+    (another wave, or the other side retaliating), else None. Compared with
+    what the row's own headlines already say, so a rewrite of the second wave
+    still folds into the second wave."""
+    if not any('attack' in (_event_identity_of(i).get('kinds') or []) for i in row.get('identities') or []):
+        return None
+    sample = row.get('sample_headline') or ''
+    told = [sample] + [i.get('headline_norm') or '' for i in row.get('identities') or [] if isinstance(i, dict)]
+    wave = _event_wave(headline)
+    if wave:
+        row_waves = {_event_wave(h) for h in told} - {None}
+        if not row_waves or (wave != 'new' and 'new' not in row_waves and wave not in row_waves):
+            return f"escalation: {wave} wave"
+    if _EVENT_RETALIATION_RE.search(headline or ''):
+        lead, row_lead = _event_lead_actor(headline), _event_lead_actor(sample)
+        if lead and row_lead and lead != row_lead and not _EVENT_RETALIATION_RE.search(sample):
+            return f"escalation: {lead} retaliation"
+    return None
+
+
+def _event_add_identity(row, ident):
+    """Append an identity, trimming the oldest past EVENT_MAX_IDENTITIES but
+    never the origin (index 0) or the article currently holding the vote."""
+    idents = row.setdefault('identities', [])
+    idents.append(ident)
+    while len(idents) > EVENT_MAX_IDENTITIES:
+        i = next((n for n in range(1, len(idents) - 1)
+                  if idents[n].get('headline_norm') != row.get('voter')), None)
+        if i is None:
+            break
+        del idents[i]
+
+
 def _event_same_event_gates(a, b):
     """None when `a` (new item) and `b` (stored identity) are the same event
     by actors, core action, speaker and object; else the failing gate."""
@@ -1303,6 +1394,8 @@ def _event_same_event_gates(a, b):
         sp = x.get('speaker')
         if sp and sp not in set(y.get('names') or []):
             return 'speaker'
+    if _event_same_strike_pair(a, b):
+        return None
     ao, bo = set(a.get('objects') or []), set(b.get('objects') or [])
     # A shared trade-restriction action (tariff / sanction / export control)
     # on a shared non-U.S. actor IS what a policy story is about: it stands
@@ -1396,11 +1489,13 @@ def _event_identity_matches(ident, row):
     """Best similarity of `ident` against any identity on `row`, or None."""
     best = None
     for stored in row.get('identities') or []:
-        sim = _event_identity_similarity(ident, _event_identity_of(stored))
+        other = _event_identity_of(stored)
+        sim = _event_identity_similarity(ident, other)
         if sim is None:
             continue
         core, overlap = sim
-        if overlap >= EVENT_IDENTITY_MIN_OVERLAP:
+        floor = EVENT_STRIKE_PAIR_MIN_OVERLAP if _event_same_strike_pair(ident, other) else EVENT_IDENTITY_MIN_OVERLAP
+        if overlap >= floor:
             if best is None or overlap > best[1]:
                 best = sim
     return best
@@ -1419,7 +1514,12 @@ def _event_identity_miss(ident, row):
         if score <= 0 or (best is not None and score <= best[1]):
             continue
         gate = _event_same_event_gates(ident, other)
-        best = (f"gate:{gate}" if gate else f"overlap<{EVENT_IDENTITY_MIN_OVERLAP}", score)
+        why = f"gate:{gate}" if gate else f"overlap<{EVENT_IDENTITY_MIN_OVERLAP}"
+        if gate == 'object':
+            # What clashed, so a near-miss can be diagnosed from the log.
+            why += (f"[{','.join((ident.get('objects') or [])[:4]) or '-'} vs "
+                    f"{','.join((other.get('objects') or [])[:4]) or '-'}]")
+        best = (why, score)
     return best
 
 
@@ -4666,14 +4766,16 @@ CONTEXT: {context}"""
         self._event_logged.add(key)
         pulse_logger.log(line)
 
-    def _event_decide(self, entry, mem, now, today, scored=None):
+    def _event_decide(self, entry, mem, now, today, scored=None, records=None):
         """Rule B, Rule C, then Rule A (event identity) for one
         classification. Mutates `mem` only;
         returns a decision dict (or None when nothing changes) that
         _apply_event_rules() applies to the classification afterwards.
         `scored`: zero-arg callable -> event-memory keys whose own card holds
         a live vote on today's board (see _event_scored_today()); only
-        called by the Tier 1 fold guard."""
+        called by the Tier 1 fold guard. `records`: zero-arg callable ->
+        {headline_norm: [classification records]} used to find the card that
+        holds the event's vote (_event_host_card()); None = no host checks."""
         ctx = entry['ctx']
         target = entry['target']
         now_iso = now.isoformat()
@@ -4718,6 +4820,7 @@ CONTEXT: {context}"""
         # EC-owned prints (jobs/data recaps) never enter geo identity.
         touched = False
         fold = None
+        takeover = None
         ec_owned = self._is_ec_survey_recap({'headline': headline, 'description': ctx.get('description'),
                                              'summary': ctx.get('summary')})
         if ec_owned:
@@ -4759,7 +4862,7 @@ CONTEXT: {context}"""
                     if kind_why:
                         refuse(f"kind-incompatible {kind_why}", rkey)
                         continue
-                    reason = _event_new_fact(ident, row)
+                    reason = _event_new_fact(ident, row) or _event_escalation(headline, row)
                     if reason is None:
                         folds.append((-sim[1], row.get('first_seen', ''), rkey, sim))
                     else:
@@ -4780,6 +4883,15 @@ CONTEXT: {context}"""
                     kept_folds = []
                     for f in folds:
                         why = self._event_t1_fold_block(ident, mem[f[2]], f[2], scored() if scored else set())
+                        if why == 'no-exact-actor-action-place' and records is not None and any(
+                                _event_same_strike_pair(ident, _event_identity_of(i))
+                                for i in mem[f[2]].get('identities') or []):
+                            # Same strike by headline, no place named: may join
+                            # the event when it reads the same direction (it
+                            # keeps or takes the Tier 1 vote, see below).
+                            t1_host = self._event_host_card(mem[f[2]], records())
+                            if t1_host and t1_host['direction'] == target.get('direction'):
+                                why = None
                         if why is None:
                             kept_folds.append(f)
                         else:
@@ -4796,6 +4908,9 @@ CONTEXT: {context}"""
                     # actor + action + place folds into it (no 2nd vote/pin)
                     # unless it carries a narrow new fact.
                     live = self._event_t1_live_match(ident, mem, scored(), identity['headline_norm'], short)
+                    if live is not None and _event_escalation(headline, mem[live[2]]):
+                        new_facts.append((live[2], _event_escalation(headline, mem[live[2]])))
+                        live = None
                     if live is not None and _event_kind_incompatible(headline, mem[live[2]]):
                         refuse(f"kind-incompatible {_event_kind_incompatible(headline, mem[live[2]])}", live[2],
                                ' | guard=t1_live')
@@ -4822,14 +4937,56 @@ CONTEXT: {context}"""
                             live_folds.append(f)
                     refused.update(f[2] for f in folds if f not in live_folds)
                     folds = live_folds
-                if folds:
+                # Who holds each event's vote. An article that would vote never
+                # folds onto an event whose known cards are all non-voting (any
+                # tier), or the event would end up with no vote at all. No
+                # record at all (not written yet, or blocked by Pierre) is not
+                # evidence of that: the fold stands.
+                hosts = {}
+                if folds and records is not None and self._event_votes(dict(target, kind=kind, tier=tier)):
+                    recs = records()
+                    for f in folds:
+                        hosts[f[2]] = self._event_host_card(mem[f[2]], recs)
+                    dead = {f[2] for f in folds if hosts[f[2]] is None and any(
+                        i.get('headline_norm') in recs for i in mem[f[2]].get('identities') or [])}
+                    for rkey in dead:
+                        refuse('fold-target-unscored', rkey, ' | guard=any_tier')
+                    folds = [f for f in folds if f[2] not in dead]
+                host = hosts.get(min(folds)[2]) if folds else None
+                if (host and host['direction'] == target.get('direction')
+                        and (tier < host['tier'] or (kind == 'first_print' and host['kind'] == 'follow_up'))):
+                    # Same event, stronger article: it takes the vote over
+                    # instead of folding. Strongest tier wins; the clock is 48h
+                    # from the earliest first_print. The old card stops voting
+                    # at score time, and only while this one is really voting
+                    # (see calculate_score()), so the event keeps one vote.
+                    row_key = min(folds)[2]
+                    row = mem[row_key]
+                    host_start = row.get('clock_start') or row.get('first_seen')
+                    if host['kind'] == 'first_print':
+                        start, hours = host_start, MAX_ARTICLE_AGE_HOURS
+                    elif kind == 'first_print':
+                        start, hours = target.get('classified_at') or now_iso, MAX_ARTICLE_AGE_HOURS
+                    else:
+                        start, hours = host_start, 24
+                    new_tier = min(tier, host['tier'])
+                    row['last_seen'] = now_iso
+                    row['voter'] = identity['headline_norm']
+                    row['clock_start'], row['clock_hours'] = start, hours
+                    _event_add_identity(row, full_identity)
+                    touched = True
+                    takeover = {'event_key': row_key, 'clock_anchor': start, 'clock_hours': hours}
+                    rules.append('event_takeover')
+                    logs.append(
+                        f"GEO MERGE | kept=\"{short}\" | absorbed=\"{host['headline'][:90]}\" | key={row_key} | "
+                        f"vote moved: T{host['tier']} {host['kind']} -> T{new_tier} {kind} | clock={start} +{hours}h")
+                    tier = new_tier
+                    outcome = 'took_over_vote'
+                elif folds:
                     _, _, row_key, sim = min(folds)
                     row = mem[row_key]
                     row['last_seen'] = now_iso
-                    idents = row.setdefault('identities', [])
-                    idents.append(full_identity)
-                    if len(idents) > EVENT_MAX_IDENTITIES:
-                        del idents[1:len(idents) - EVENT_MAX_IDENTITIES + 1]
+                    _event_add_identity(row, full_identity)
                     touched = True
                     clock_hours = row.get('clock_hours') or (
                         24 if row.get('haiku_kind_on_first_seen') == 'follow_up' else MAX_ARTICLE_AGE_HOURS)
@@ -4848,6 +5005,9 @@ CONTEXT: {context}"""
                         f"haiku_kind={haiku_kind} | clock=original {fold['clock_anchor']} +{clock_hours}h | "
                         f"matched=\"{row.get('sample_headline', '')[:90]}\"{t1_note} | headline={short}"
                     )
+                    logs.append(
+                        f"GEO MERGE | kept=\"{(host or {}).get('headline', row.get('sample_headline', ''))[:90]}\" | "
+                        f"absorbed=\"{short}\" | key={row_key} | clock={fold['clock_anchor']} +{clock_hours}h")
                     outcome = 'folded'
                 else:
                     # Strike clock (before tier): a kinetic act Haiku called
@@ -4908,9 +5068,9 @@ CONTEXT: {context}"""
                                      f"headline={short}")
 
         decision = None
-        if (kind, tier) != (haiku_kind, haiku_tier) or fold:
+        if (kind, tier) != (haiku_kind, haiku_tier) or fold or takeover:
             decision = {'kind': kind, 'tier': tier, 'haiku_kind': haiku_kind, 'haiku_tier': haiku_tier,
-                        'rules': rules, 'logs': logs, 'fold': fold}
+                        'rules': rules, 'logs': logs, 'fold': fold, 'takeover': takeover}
         return decision, touched
 
     @staticmethod
@@ -5004,6 +5164,63 @@ CONTEXT: {context}"""
             if best is None or cand < best:
                 best = cand
         return best
+
+    @staticmethod
+    def _event_votes(c):
+        """True when a classification record is one calculate_score() counts
+        (clock not checked here)."""
+        return bool(isinstance(c, dict) and c.get('relevant') and (c.get('confidence') or 0) >= 0.75
+                    and c.get('direction') in ('bullish', 'bearish') and c.get('tier') in (1, 2, 3)
+                    and c.get('gate_pass') is not False and not c.get('event_folded')
+                    and not c.get('duplicate_of') and not c.get('drop_reason') and not c.get('reaction_only'))
+
+    def _event_record_index(self, disk_records, live_records):
+        """{headline_norm: [records]}; this pass's in-memory records replace
+        the disk copy of the same article."""
+        live, out = {}, {}
+        for src, dest in ((live_records, live), (disk_records, out)):
+            for h, c in src or []:
+                if h and isinstance(c, dict):
+                    dest.setdefault(_event_headline_norm(h), []).append(dict(c, headline=h))
+        out.update(live)
+        return out
+
+    def _event_host_card(self, row, index):
+        """The live card holding `row`'s vote: {headline, tier, direction,
+        kind}, or None when nothing on the event is voting. The recorded voter
+        first, then the event's articles in order; an article dropped as a
+        duplicate counts through the card it was merged into."""
+        norms = [i.get('headline_norm') for i in row.get('identities') or [] if isinstance(i, dict)]
+        norms.sort(key=lambda n: n != row.get('voter'))
+        for hn in norms:
+            for c in index.get(hn, []):
+                cands = index.get(_event_headline_norm(c['duplicate_of']), []) if c.get('duplicate_of') else [c]
+                for v in cands:
+                    if self._event_votes(v) and not self._clock_expired(
+                            dict(v, classified_at=v.get('classified_at') or v.get('pinned_at') or '')):
+                        return {'headline': v['headline'], 'tier': v['tier'], 'direction': v['direction'],
+                                'kind': 'follow_up' if v.get('kind') == 'follow_up' else 'first_print'}
+        return None
+
+    def _event_superseded(self, voting_items):
+        """Indexes of voting items whose event's vote was taken over by a
+        stronger article that is ALSO voting right now. If the stronger one is
+        gone (expired, blocked, dropped), the older card votes again."""
+        norms = [_event_headline_norm(i.get('headline') or '') for i in voting_items]
+        out = set()
+        try:
+            with self._event_memory_lock:
+                mem, _ = self._load_event_memory()
+            for row in mem.values():
+                voter = row.get('voter')
+                if not voter or voter not in norms:
+                    continue
+                members = {i.get('headline_norm') for i in row.get('identities') or [] if isinstance(i, dict)}
+                out |= {n for n, hn in enumerate(norms) if hn in members and hn != voter}
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Event vote check failed — every card keeps its vote: {e}", level="WARNING")
+            return set()
+        return out
 
     def _event_scored_disk_records(self):
         """(headline, record) pairs from the cache and pin files on disk."""
@@ -5499,9 +5716,14 @@ CONTEXT: {context}"""
                     if not disk_memo:
                         disk_memo.append(self._event_scored_disk_records())
                     return self._event_scored_today(mem, today, live_records=live, disk_records=disk_memo[0])
+
+                def records():
+                    if not disk_memo:
+                        disk_memo.append(self._event_scored_disk_records())
+                    return self._event_record_index(disk_memo[0], live)
                 for n, entry in enumerate(entries):
                     try:
-                        decision, touched = self._event_decide(entry, mem, now, today, scored)
+                        decision, touched = self._event_decide(entry, mem, now, today, scored, records)
                         dirty = dirty or touched
                         if decision:
                             decisions.append((entry, decision))
@@ -5536,6 +5758,9 @@ CONTEXT: {context}"""
                         # Read by the outcome-divergence keep (never overrides
                         # a live Tier 1 match). Not persisted.
                         target['t1_live_fold'] = True
+                if d.get('takeover'):
+                    # Holds the event's vote now: own card, event's clock.
+                    target.update(d['takeover'])
                 changed_stores.add(entry.get('store', ''))
                 for line in d['logs']:
                     # A pin and its own cache entry are the same article; if
@@ -6529,7 +6754,7 @@ CONTEXT: {context}"""
         reaction_only_count = 0
         folded_count = 0
         event_folded_count = 0
-        voting_count = 0
+        votes = []  # (item, signed weighted score, weight)
         tier_map = {1: (1.7, 4.0), 2: (0.75, 2.0), 3: (0.35, 1.0)}
         # Self-fold invariant at scoring time (e.g. a served cached snapshot
         # or pin list from before the on-disk heal). Memory read only when
@@ -6550,6 +6775,7 @@ CONTEXT: {context}"""
                     f"⚠️ PINNED CARD NOT SCORED | tier={item.get('haiku_tier')} | reason={reason} | "
                     f"headline={str(item.get('headline') or '')[:90]}", level="WARNING")
         for item in items:
+            item.pop('event_superseded', None)
             # Keyword-fallback-only articles (no Haiku confirmation yet) never
             # contribute to the score — a pure keyword match is not a confirmed
             # classification. They stay visible (identify_flags() shows them as
@@ -6669,9 +6895,17 @@ CONTEXT: {context}"""
                     f"🧭 Geo tier (keyword fallback) | {item.get('headline', '')[:60]} | base={tier_score} | "
                     f"priority={kw_priority} | {direction} | conf={conf}"
                 )
-            weighted_sum += article_score * sign * tier_weight
-            total_weight += tier_weight
-            voting_count += 1
+            votes.append((item, article_score * sign * tier_weight, tier_weight))
+        superseded = self._event_superseded([v[0] for v in votes])
+        for n, (item, contribution, weight) in enumerate(votes):
+            if n in superseded:
+                item['event_superseded'] = True
+                event_folded_count += 1
+                _not_scored(item, 'event_superseded')
+                continue
+            weighted_sum += contribution
+            total_weight += weight
+        voting_count = len(votes) - len(superseded)
         tiered_count = haiku_tier_count + fallback_tier_count
         if tiered_count:
             pulse_logger.log(
@@ -7016,7 +7250,7 @@ CONTEXT: {context}"""
             if not isinstance(item, dict):
                 continue
             key = item.get('event_key')
-            if key and item.get('event_folded'):
+            if (key and item.get('event_folded')) or item.get('event_superseded'):
                 continue
             if key:
                 cards_by_key[key] = len(display_items)
