@@ -23,6 +23,34 @@ _COT_API_CODES = {'S&P 500': '13874+', 'NASDAQ': '20974+'}
 _SEMIWEEKLY_START = date(2026, 12, 16)
 _REPORT_DATE_RE = re.compile(r'Positions\s+as\s+of\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})', re.IGNORECASE)
 
+def cot_flow_label(long_change, short_change):
+    """Plain-language label for one report's gross long/short flow (display only).
+
+    long_change / short_change are the report-over-report changes in combined
+    (asset manager + leveraged) gross longs and shorts. Returns (label, note).
+    The net change alone cannot distinguish trimming from short-building;
+    the gross pair can.
+    """
+    dl, ds = long_change, short_change
+    if dl > 0 and ds < 0:
+        return 'AGGRESSIVE BUYING', 'Big money bought more and the people betting against price gave up. Both moves point up, so this is the strongest bullish sign.'
+    if dl < 0 and ds > 0:
+        return 'AGGRESSIVE SELLING', 'Big money sold what they owned and started betting price falls. Both moves point down, so this is the strongest bearish sign.'
+    if dl > 0 and ds >= 0:
+        if dl > ds:
+            return 'ADDING LONGS', 'Big money keeps buying more than they bet against. Slow, steady belief that price goes up.'
+        return 'BUILDING SHORTS', 'Big money is quietly betting price falls more than they are buying. A bearish lean building under the surface.'
+    if dl < 0 and ds <= 0:
+        if abs(dl) > abs(ds):
+            return 'TRIMMING', 'Big money sold some of what they owned, probably taking profit. Not betting against price, just less bullish than before.'
+        return 'SHORT COVERING', 'The people betting price falls are closing those bets, which means buying. Price can rise from this, but it is weak fuel — it stops when they finish.'
+    if dl == 0 and ds > 0:
+        return 'BUILDING SHORTS', 'Big money started betting price falls and bought nothing new. A bearish lean building under the surface.'
+    if dl == 0 and ds < 0:
+        return 'SHORT COVERING', 'The people betting price falls closed those bets, which means buying. Weak fuel — it stops when they finish.'
+    return 'FLAT', 'Big money did not change their bets this report.'
+
+
 class InstitutionalPipeline:
     def __init__(self):
         self.timezone = pytz.timezone(TIMEZONE)
@@ -198,6 +226,22 @@ class InstitutionalPipeline:
                     'leveraged_short': int(float(r['lev_money_positions_short'])),
                 }
                 built = self._build_positions(positions, instrument)
+                if built:
+                    # Gross flow label (display only): CFTC publishes the
+                    # report-over-report change per category, so the label
+                    # needs no prior-report arithmetic.
+                    try:
+                        long_change = (int(float(r['change_in_asset_mgr_long']))
+                                       + int(float(r['change_in_lev_money_long'])))
+                        short_change = (int(float(r['change_in_asset_mgr_short']))
+                                        + int(float(r['change_in_lev_money_short'])))
+                        label, note = cot_flow_label(long_change, short_change)
+                        built['long_change'] = long_change
+                        built['short_change'] = short_change
+                        built['flow_label'] = label
+                        built['flow_note'] = note
+                    except (KeyError, TypeError, ValueError):
+                        pass
                 pr = prior_by_code.get(code)
                 if built and pr:
                     # Net of the previous CFTC report, so the change is report-over-report
