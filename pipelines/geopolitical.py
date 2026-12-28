@@ -1242,6 +1242,7 @@ def _event_identity(ctx, today):
                          if (t[:1] == '#' and t[1:] in _EVENT_OBJECT_CONCEPTS) or t[:1] == '!'}
                         | {'!' + s for s in _event_sites(headline if not headline.istitle() else '')})
     return {
+        'headline': headline,
         'tokens': sorted(tokens),
         'actors': sorted(_event_actor_hits(norm)),
         'hl_actors': sorted(_event_actor_hits(hl_norm)),
@@ -1303,6 +1304,84 @@ def _event_same_strike_pair(a, b):
         return False
     ap, bp = set(a.get('hl_objects') or []), set(b.get('hl_objects') or [])
     return not (ap and bp and not ap & bp)
+
+
+# Same-event rule for non-strike stories (sanctions, ceasefires, summits,
+# blockades). Deliberately strict: a wrong merge deletes a real vote, a miss
+# only falls back to the older token matching.
+_EVENT_PAIR_FAMILIES = (
+    ('sanctions', re.compile(r'\bsanction(?:s|ed|ing)?\b')),
+    ('ceasefire', re.compile(r'\b(?:ceasefires?|cease-fires?|truces?)\b')),
+    ('summit', re.compile(r'\b(?:summit|meets?|meeting|met)\b')),
+    ('blockade', re.compile(r'\bblockad(?:e|es|ed|ing)\b')),
+)
+# A different status is a different fact: both headlines must carry the same set.
+_EVENT_PAIR_STATUS = (
+    ('relax', r'lift\w*|eas(?:e|es|ed|ing)|waiv\w*|suspend\w*|remov\w*|relief'),
+    ('broken', r'collaps\w*|break(?:s|ing)?(?: down)?|broke|broken|violat\w*|resum\w*|'
+               r'end(?:s|ed|ing)? (?:the |a |its )?(?:ceasefire|cease-fire|truce)|(?:ceasefire|cease-fire|truce) end(?:s|ed)'),
+    ('rejected', r'reject\w*|refus\w*|snub\w*'),
+    ('called_off', r'cancel\w*|scrap\w*|delay\w*|postpon\w*'),
+    ('extended', r'extend\w*|extension|renew\w*'),
+    ('negated', r'no|not|never|without|fail\w*|stall\w*'),
+    ('threat', r'warn\w*|threat\w*|vow\w*|may|might|could|would|weigh\w*|consider\w*|plan(?:s|ned|ning)?|propos\w*|'
+               r'seek\w*|expected|possible|potential|talks? (?:on|about|over)'),
+    ('again', r'second|third|fourth|another|further|additional|round'),
+)
+_EVENT_PAIR_STATUS_RES = tuple((n, re.compile(r'\b(?:' + p + r')\b')) for n, p in _EVENT_PAIR_STATUS)
+_EVENT_PAIR_FILLER = frozenset((
+    'the a an on against with over after amid as in to of for and at by from its their new fresh says say said '
+    'announces announce announced imposes impose imposed slaps slap slapped hits hit unveils unveil issues issue '
+    'agrees agree agreed reaches reach reached holds hold held begins begin starts start tighter sweeping major '
+    'government president leader officials official amp s trump xi putin jinping'
+).split())
+
+
+def _event_pair_parts(headline):
+    """(family, actors, status, detail words) of a headline, or None when it
+    is not exactly one of the families."""
+    t = _event_norm_text(headline)
+    families = [(n, rx) for n, rx in _EVENT_PAIR_FAMILIES if rx.search(t)]
+    if len(families) != 1:
+        return None
+    family, family_rx = families[0]
+    actors = set(_event_actor_hits(t))
+    if re.search(r'\bxi\b', t):
+        actors.add('china')
+    status = frozenset(n for n, rx in _EVENT_PAIR_STATUS_RES if rx.search(t))
+    rest = family_rx.sub(' ', t)
+    for _, rx in _EVENT_ACTOR_RES + _EVENT_PAIR_STATUS_RES:
+        rest = rx.sub(' ', rest)
+    detail = frozenset(w[:-1] if len(w) > 3 and w.endswith('s') else w
+                       for w in re.findall(r'[a-z0-9]+', rest)
+                       if len(w) > 1 and w not in _EVENT_PAIR_FILLER)
+    return family, frozenset(actors), status, detail
+
+
+def _event_same_family_pair(a, b, ha, hb):
+    """True when headlines `ha` and `hb` (identities `a`, `b`) report the same
+    sanctions / ceasefire / summit / blockade act: same family, same two or
+    more actors, same status, action days within the window, and neither
+    headline naming a detail the other contradicts."""
+    pa, pb = _event_pair_parts(ha), _event_pair_parts(hb)
+    if not pa or not pb or pa[:3] != pb[:3] or len(pa[1]) < 2:
+        return False
+    if not (pa[3] <= pb[3] or pb[3] <= pa[3]):
+        return False
+    try:
+        days = abs((datetime.strptime(a['event_date'], '%Y-%m-%d')
+                    - datetime.strptime(b['event_date'], '%Y-%m-%d')).days)
+    except Exception:
+        return False
+    return days <= EVENT_SAME_ACTION_DAY_WINDOW
+
+
+def _event_same_pair(a, b):
+    """Same strike, or same non-strike act, by headline."""
+    if _event_same_strike_pair(a, b):
+        return True
+    ha, hb = a.get('headline'), b.get('headline')
+    return bool(ha and hb and _event_same_family_pair(a, b, ha, hb))
 
 
 # A headline that says this is ANOTHER act, not a rewrite of the first one.
@@ -1371,6 +1450,15 @@ def _event_add_identity(row, ident):
 def _event_same_event_gates(a, b):
     """None when `a` (new item) and `b` (stored identity) are the same event
     by actors, core action, speaker and object; else the failing gate."""
+    ha, hb = a.get('headline'), b.get('headline')
+    if ha and hb:
+        # Lifted / collapsed / rejected / extended is a different act from
+        # imposed / agreed: it keeps its own vote however similar the words.
+        pa, pb = _event_pair_parts(ha), _event_pair_parts(hb)
+        if pa and pb and pa[0] == pb[0] and pa[2] != pb[2]:
+            return 'status'
+        if _event_same_family_pair(a, b, ha, hb):
+            return None
     aa, ba = set(a.get('actors') or []), set(b.get('actors') or [])
     if aa and ba and not aa & ba:
         return 'actors'
@@ -1494,7 +1582,7 @@ def _event_identity_matches(ident, row):
         if sim is None:
             continue
         core, overlap = sim
-        floor = EVENT_STRIKE_PAIR_MIN_OVERLAP if _event_same_strike_pair(ident, other) else EVENT_IDENTITY_MIN_OVERLAP
+        floor = EVENT_STRIKE_PAIR_MIN_OVERLAP if _event_same_pair(ident, other) else EVENT_IDENTITY_MIN_OVERLAP
         if overlap >= floor:
             if best is None or overlap > best[1]:
                 best = sim
@@ -1528,7 +1616,12 @@ def _event_new_fact(ident, row):
     have (so it is a NEW event, first_print), else None."""
     stored = [_event_identity_of(s) for s in row.get('identities') or []]
     row_stage = max([s.get('stage') or 0 for s in stored] or [0])
-    if ident['stage'] >= 2 and ident['stage'] > row_stage:
+    # A matched sanctions/ceasefire/summit/blockade pair already agrees on
+    # status, so "announces" -> "imposes" is wording, not a new stage. A row
+    # still at the talk stage (1) does move on.
+    rewrite = any(s.get('headline') and ident.get('headline')
+                  and _event_same_family_pair(ident, s, ident['headline'], s['headline']) for s in stored)
+    if ident['stage'] >= 2 and ident['stage'] > row_stage and not (rewrite and row_stage != 1):
         return f"stage {row_stage}->{ident['stage']}"
     row_amounts = set()
     for s in stored:
@@ -1551,7 +1644,7 @@ def _event_new_fact(ident, row):
             row_names.update(_event_plain(s.get('tokens') or []))
     # A policy action asserted now (announced/imposed/signed...) on an object
     # the row never mentions ("tariffs on semiconductors" vs a steel row).
-    if ident['stage'] >= 2 and ident['stage'] >= row_stage:
+    if ident['stage'] >= 2 and ident['stage'] >= row_stage and not rewrite:
         new_obj = [w for w in ident.get('hl_stems') or [] if w not in row_stems]
         if new_obj:
             return f"policy action on new object '{new_obj[0]}'"
@@ -4884,7 +4977,7 @@ CONTEXT: {context}"""
                     for f in folds:
                         why = self._event_t1_fold_block(ident, mem[f[2]], f[2], scored() if scored else set())
                         if why == 'no-exact-actor-action-place' and records is not None and any(
-                                _event_same_strike_pair(ident, _event_identity_of(i))
+                                _event_same_pair(ident, _event_identity_of(i))
                                 for i in mem[f[2]].get('identities') or []):
                             # Same strike by headline, no place named: may join
                             # the event when it reads the same direction (it
