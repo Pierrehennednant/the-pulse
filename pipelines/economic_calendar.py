@@ -774,6 +774,7 @@ class EconomicCalendarPipeline:
             response = client.messages.create(
                 model='claude-haiku-5-5',
                 max_tokens=8,
+                thinking={"type": "disabled"},  # thinking is on by default and ate the 8 tokens
                 messages=[{'role': 'user', 'content': prompt}]
             )
             # Thinking-first models put a ThinkingBlock (no .text) ahead of
