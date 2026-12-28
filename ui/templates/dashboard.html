@@ -161,6 +161,58 @@
             font-size: 13px;
         }
         .data-row:last-child { border-bottom: none; }
+        /* Breathing room for the two dense pillars (EC + Institutional).
+           Scoped by card id so Macro/Geo keep their current rhythm.
+           Same colors, same design language — only space and grouping. */
+        #card-economic, #card-institutional { padding: 20px; }
+        #card-economic .pillar-header, #card-institutional .pillar-header { margin-bottom: 6px; }
+        #card-economic .pillar-weight, #card-institutional .pillar-weight { margin-bottom: 16px; }
+        #card-economic .flag-item {
+            padding: 16px;
+            margin-bottom: 14px;
+            border-radius: 12px;
+        }
+        #card-economic .flag-title {
+            font-size: 14px;
+            line-height: 1.5;
+            margin-bottom: 10px;
+        }
+        #card-economic .flag-meta { margin-bottom: 10px; }
+        #card-economic .data-row, #card-institutional .data-row {
+            padding: 10px 0;
+            line-height: 1.5;
+        }
+        .inst-index { padding: 6px 0 18px; }
+        .inst-index + .inst-index { border-top: 1px solid #1a2030; padding-top: 18px; }
+        .inst-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+        .inst-name { font-size: 15px; font-weight: 600; color: #e0e6f0; letter-spacing: 0.3px; }
+        .inst-dir {
+            font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
+            padding: 3px 10px; border-radius: 20px;
+        }
+        .inst-dir-bullish { background: rgba(46,204,113,0.14); color: #2ecc71; }
+        .inst-dir-bearish { background: rgba(231,76,60,0.14); color: #e74c3c; }
+        .inst-dir-neutral { background: rgba(243,156,18,0.14); color: #f39c12; }
+        .inst-net {
+            font-size: 30px; font-weight: 700; line-height: 1.15;
+            font-variant-numeric: tabular-nums; color: #e0e6f0;
+        }
+        .inst-net-label { font-size: 11px; color: #4a5a70; margin-top: 2px; letter-spacing: 0.4px; }
+        .inst-stats {
+            display: flex; gap: 28px; margin-top: 16px;
+        }
+        .inst-stat-label { font-size: 10px; color: #4a5a70; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 3px; }
+        .inst-stat-value { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+        .inst-flow { margin-top: 16px; }
+        .inst-updates {
+            font-size: 11px; color: #4a5a70; text-align: center;
+            border-top: 1px solid #1a2030; padding-top: 14px;
+        }
         .data-label { color: #7a8fa8; }
         .data-value { font-weight: 600; }
         .value-bullish { color: #2ecc71; }
@@ -584,12 +636,13 @@
             const eventId = e.title.replace(/[^a-zA-Z0-9]/g, '_');
             const canEditPrev = !isSpeech && e.title !== 'FOMC Statement';
 
-            html += `<div class="flag-item">
-                <div class="flag-title">${e.title}${ecCategory(e.title) ? `<span class="ec-cat">${ecCategory(e.title)}</span>` : ''}</div>
+            html += `<div class="flag-item" style="position:relative">
+                ${(canEditPrev || isPending || isSpeech) ? `<span style="position:absolute;top:14px;right:14px;display:flex;align-items:center;gap:10px">${canEditPrev ? `<button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" style="background:none;border:none;color:#4a5a70;font-size:11px;cursor:pointer;padding:0" title="Correct a revised Previous (display only — never changes the score)">edit</button>` : ''}${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="background:none;border:none;color:#4a5a70;font-size:12px;cursor:pointer;padding:0" title="Remove from today's calendar">✕</button>` : ''}</span>` : ''}
+                <div class="flag-title" style="padding-right:64px">${e.title}${ecCategory(e.title) ? `<span class="ec-cat">${ecCategory(e.title)}</span>` : ''}</div>
                 <div class="flag-meta">
                     <span class="flag-status ${statusClass}">${scoreLabel}</span>
                     <span class="flag-source">${e.time_est}</span>
-                    ${(canEditPrev || isPending || isSpeech) ? `<span style="margin-left:auto;display:flex;align-items:center;gap:12px">${canEditPrev ? `<button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Correct a revised Previous (display only — never changes the score)" aria-label="Edit Previous">edit</button>` : ''}${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="background:none;color:#2a3a55;border:1px solid #1e2d4a;border-radius:4px;padding:1px 7px;font-size:10px;cursor:pointer;line-height:1.6" title="Remove from today's calendar">✕</button>` : ''}</span>` : ''}
+
                 </div>
                 <div class="data-row"><span class="data-label">Previous</span><span class="data-value">${e.previous_display || e.previous}${e.previous_override ? ` <span title="Edited by hand — the feed shows ${e.previous}" style="color:#f39c12">✎</span>` : ''}</span></div>
                 ${isRateDecision
@@ -685,7 +738,7 @@
             const up = change > 0;
             const fg = up ? '#2ecc71' : '#e74c3c';
             const bg = up ? 'rgba(46,204,113,0.14)' : 'rgba(231,76,60,0.14)';
-            return `<span style="display:inline-block;margin-top:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;color:${fg};background:${bg}">${up ? '▲ +' : '▼ −'}${abs} this week</span>`;
+            return `<span style="color:${fg}">${up ? '▲ +' : '▼ −'}${abs}</span>`;
         };
 
         const flowPill = (d) => {
@@ -699,25 +752,34 @@
             const why = (d.long_change !== undefined && d.short_change !== undefined)
                 ? ` <a href="#" onclick="event.preventDefault();const e=this.nextElementSibling;e.style.display=e.style.display==='none'?'block':'none'" style="font-size:11px;color:#7a8fa8;text-decoration:underline">why?</a><div style="display:none;font-size:11px;color:#7a8fa8;margin-top:2px;max-width:230px">${d.flow_note || ''} (Longs ${fmt(d.long_change)}, shorts ${fmt(d.short_change)} vs last report.)</div>`
                 : '';
-            return `<br><span style="display:inline-block;margin-top:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;letter-spacing:0.4px;color:${fg};background:${bg}">${d.flow_label}</span>${why}${note}`;
+            return `<span style="display:inline-block;margin-top:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;letter-spacing:0.4px;color:${fg};background:${bg}">${d.flow_label}</span>${why}${note}`;
         };
 
-        const netRow = (label, d) => `
-            <div class="data-row" style="align-items:flex-start">
-                <span class="data-label">${label}</span>
-                <span style="text-align:right">
-                    <span class="data-value" style="font-variant-numeric:tabular-nums">${(d.combined_net || 0).toLocaleString()}</span>
-                    <span style="font-size:11px;color:#7a8fa8"> ${d.net_pct || 0}% of OI</span>
-                    <br>${deltaPill(d.wow_change)}${flowPill(d)}
-                </span>
+        const indexBlock = (label, d) => `
+            <div class="inst-index">
+                <div class="inst-head">
+                    <span class="inst-name">${label}</span>
+                    <span class="inst-dir inst-dir-${(d.direction || 'neutral').toLowerCase()}">${(d.direction || 'N/A').toUpperCase()}</span>
+                </div>
+                <div class="inst-net">${(d.combined_net || 0).toLocaleString()}</div>
+                <div class="inst-net-label">NET POSITION</div>
+                <div class="inst-stats">
+                    <div>
+                        <div class="inst-stat-label">Share of OI</div>
+                        <div class="inst-stat-value">${d.net_pct || 0}%</div>
+                    </div>
+                    <div>
+                        <div class="inst-stat-label">This week</div>
+                        <div class="inst-stat-value">${deltaPill(d.wow_change) || '—'}</div>
+                    </div>
+                </div>
+                <div class="inst-flow">${flowPill(d)}</div>
             </div>`;
 
         html += `
-            <div class="data-row"><span class="data-label">NQ Direction</span><span class="data-value ${valClass(nq.direction)}">${(nq.direction || 'N/A').toUpperCase()}</span></div>
-            ${netRow('NQ Net Position', nq)}
-            <div class="data-row"><span class="data-label">ES Direction</span><span class="data-value ${valClass(es.direction)}">${(es.direction || 'N/A').toUpperCase()}</span></div>
-            ${netRow('ES Net Position', es)}
-            <div class="data-row"><span class="data-label">Updates</span><span class="data-value" style="color:#7a8fa8">${data.update_frequency || 'Weekly'}</span></div>`;
+            ${indexBlock('NQ', nq)}
+            ${indexBlock('ES', es)}
+            <div class="inst-updates">Updates ${data.update_frequency || 'Weekly'}</div>`;
         return html;
     }
 
