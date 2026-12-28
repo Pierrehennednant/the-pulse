@@ -1413,6 +1413,42 @@ def _event_lead_actor(headline):
     return min(hits)[1] if hits else None
 
 
+# Haiku calls with a one-word answer: thinking is on by default on Haiku 5.5
+# and counts against max_tokens, which left these replies empty.
+_NO_THINKING = {"type": "disabled"}
+
+_EVENT_REVERSAL_RE = re.compile(
+    r"\b(?:won't|will not|will no longer|not going to|refus(?:es|ed) to|declin(?:es|ed) to|decid(?:es|ed) not to)\s+"
+    r"(?:sign|impose|strike|attack|meet|join|extend|lift|send|deploy|attend|allow|back|support|ratify|approve)\b"
+    r"|\b(?:in a reversal|revers(?:es|ed) (?:course|decision)|backtrack\w*|backs? off|u-turn)\b")
+_EVENT_LIFT_RE = re.compile(r"\b(?:lift(?:s|ed|ing)?|eas(?:e|es|ed|ing)|waiv\w*|suspend\w*|remov\w*|relief)\b")
+_EVENT_RESTRICTION_RE = re.compile(r"\b(?:sanctions?|tariffs?|blockade|embargo|ban|restrictions?|controls?|curbs?)\b")
+
+
+def _event_changed_from(headline, other):
+    """Reason when `headline` reports a change to what `other` reported, so it
+    must not be dropped or merged as the same story; else None."""
+    a, b = (_event_norm_text((h or '').replace('\u2019', "'")) for h in (headline, other))
+    if bool(_EVENT_REVERSAL_RE.search(a)) != bool(_EVENT_REVERSAL_RE.search(b)):
+        return 'reversal'
+    if (_EVENT_RESTRICTION_RE.search(a) and _EVENT_RESTRICTION_RE.search(b)
+            and bool(_EVENT_LIFT_RE.search(a)) != bool(_EVENT_LIFT_RE.search(b))):
+        return 'lifted-vs-imposed'
+    pa, pb = _event_pair_parts(headline), _event_pair_parts(other)
+    if pa and pb and pa[0] == pb[0] and pa[2] != pb[2]:
+        return 'status'
+    wave = _event_wave(headline)
+    if wave:
+        other_wave = _event_wave(other)
+        if not other_wave or (wave != 'new' and other_wave != 'new' and wave != other_wave):
+            return f'{wave} wave'
+    if _EVENT_RETALIATION_RE.search(headline or '') and not _EVENT_RETALIATION_RE.search(other or ''):
+        lead, other_lead = _event_lead_actor(headline), _event_lead_actor(other)
+        if lead and other_lead and lead != other_lead:
+            return f'{lead} retaliation'
+    return None
+
+
 def _event_escalation(headline, row):
     """Reason string when the headline escalates the strike event on `row`
     (another wave, or the other side retaliating), else None. Compared with
@@ -4002,6 +4038,19 @@ Articles to classify:
         pulse_logger.log(f"RECONCILE HARD-KEEP ran | checked={len(pinned)} changed={removed}")
         return {'checked': len(pinned), 'changed': removed}
 
+    def _find_same_story(self, headline, summary, candidates):
+        """First candidate Haiku calls the same story, or None. A candidate the
+        headline changes (reversal, lift, new wave, retaliation, status) is
+        never asked about, so it cannot swallow the article."""
+        for other, other_class in candidates:
+            why = _event_changed_from(headline, other)
+            if why:
+                pulse_logger.log(f"DUP CHECK SKIPPED | reason={why} | headline={headline[:90]} | against={other[:60]}")
+                continue
+            if self.is_same_story(headline, other, summary, other_class.get('summary', '')):
+                return other
+        return None
+
     def is_same_story(self, new_headline, other_headline, new_summary='', other_summary=''):
         """Ask Haiku whether two articles cover the same underlying story.
 
@@ -4045,9 +4094,15 @@ Respond with only one word: SAME or DIFFERENT"""
             response = self.anthropic_client.messages.create(
                 model="claude-haiku-5-5",
                 max_tokens=10,
+                thinking=_NO_THINKING,
                 messages=[{"role": "user", "content": prompt}]
             )
             result = _first_text(response).strip().upper()
+            if result not in ("SAME", "DIFFERENT"):
+                pulse_logger.log(
+                    f"⚠️ is_same_story() unreadable reply {result[:40]!r} "
+                    f"(stop_reason={getattr(response, 'stop_reason', None)}) — treated as DIFFERENT | "
+                    f"headline={new_headline[:90]}", level="WARNING")
             return result == "SAME"
         except Exception as e:
             pulse_logger.log(f"⚠️ Haiku story comparison failed: {e}", level="WARNING")
@@ -4096,6 +4151,7 @@ Respond with only one word: DIVERGED or UNCHANGED"""
             response = self.anthropic_client.messages.create(
                 model="claude-haiku-5-5",
                 max_tokens=10,
+                thinking=_NO_THINKING,
                 messages=[{"role": "user", "content": prompt}]
             )
             raw = _first_text(response)
@@ -6508,12 +6564,8 @@ CONTEXT: {context}"""
                                     ]
                                     active_entries.sort(key=lambda hc: hc[1].get('classified_at', ''), reverse=True)
                                     candidates = active_entries[:15]
-                                    for existing_headline, existing_class in candidates:
-                                        if self.is_same_story(headline, existing_headline,
-                                                              new_class.get('summary', ''),
-                                                              existing_class.get('summary', '')):
-                                            duplicate_of = existing_headline
-                                            break
+                                    duplicate_of = self._find_same_story(
+                                        headline, new_class.get('summary', ''), candidates)
                                     # Explicit outcome every time this runs — a silent miss here is
                                     # exactly what let the Sep 18 Warsh recap open a fresh pin
                                     # instead of folding into anything: there was no log line either
