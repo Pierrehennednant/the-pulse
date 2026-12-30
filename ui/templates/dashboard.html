@@ -596,8 +596,8 @@
     }
 
     // Expected-vs-surprise read for FOMC Meeting Minutes (utils/fed_read.py).
-    // Display only: saved to /api/fed_read, never to /api/manual_input, so it
-    // can't reach any vote, tally or confidence.
+    // Filled automatically (utils/fed_auto.py); the form below overrides it.
+    // Only a bullish/bearish surprise tag is scored.
     function fedReadBlock(e, eventId) {
         const r = e.fed_read || {};
         const tagText = {bullish: '🟢 Bullish', bearish: '🔴 Bearish', no_surprise: '🟡 No surprise'};
@@ -612,19 +612,27 @@
             r.expected_at ? ` <span style="color:#4a5a70">· ${fmtTime(r.expected_at)}</span>` : '';
         const tagCls = r.tag === 'bullish' ? valClass('bullish') : r.tag === 'bearish' ? valClass('bearish') : valClass('neutral');
         const hasRead = !!(r.expected || r.surprise || r.tag);
+        const a = r.auto;
+        const released = new Date() >= new Date((e.event_date || '') + 'T14:00:00-05:00');
+        const source = r.tag_source === 'manual' ? 'set by you' : r.tag_source === 'auto' ? 'auto' : '';
+        const autoBlock = a ? `
+                <div style="margin-top:6px;font-size:13px;line-height:1.5;color:#e0e6f0">${escHtml(a.takeaway)}</div>
+                ${a.quote ? `<div style="font-size:11px;color:#7a8fa8;margin:4px 0;font-style:italic">"${escHtml(a.quote)}"</div>` : ''}`
+            : (released && !r.tag ? '<div style="margin-top:6px;font-size:12px;color:#f39c12">⏳ Pending: waiting on the official minutes text</div>' : '');
         const field = 'width:100%;box-sizing:border-box;background:#0a0e1a;border:1px solid #2a4a7a;border-radius:6px;padding:6px 10px;color:#e0e6f0;font-size:12px;outline:none;font-family:inherit;resize:vertical';
         const opt = (v, label) => `<option value="${v}"${(r.tag || '') === v ? ' selected' : ''}>${label}</option>`;
-        return `
+        return `${autoBlock}
                 ${hasRead ? `
                 <div style="margin-top:6px;font-size:12px;line-height:1.45">
                     <div style="color:#7a8fa8">Expected going in${expectedNote}</div>
                     <div style="color:#e0e6f0;margin-bottom:6px;white-space:pre-wrap">${r.expected ? escHtml(r.expected) : '—'}</div>
-                    <div style="color:#7a8fa8">Surprise vs presser</div>
+                    <div style="color:#7a8fa8">Your note</div>
                     <div style="color:#e0e6f0;margin-bottom:6px;white-space:pre-wrap">${r.surprise ? escHtml(r.surprise) : '—'}</div>
                 </div>
-                <div class="data-row"><span class="data-label">Read</span><span class="data-value ${tagCls}">${tagText[r.tag] || 'Not tagged yet'}</span></div>` : ''}
+                <div class="data-row"><span class="data-label">Read</span><span class="data-value ${tagCls}">${tagText[r.tag] || 'Not tagged yet'}${source ? ' · ' + source : ''}</span></div>
+                <div class="data-row"><span class="data-label">EC vote</span><span class="data-value">${e.fed_vote !== undefined ? e.fed_vote : 'none'}</span></div>` : ''}
                 <div style="margin-top:10px;padding-top:10px;border-top:1px solid #1e2d4a">
-                    <div style="font-size:11px;color:#4a9eff;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">📝 Expected vs surprise · bias only, not scored</div>
+                    <div style="font-size:11px;color:#4a9eff;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">📝 Override · only a bullish/bearish surprise is scored</div>
                     <textarea id="fr_expected_${eventId}" class="fedread-field" rows="2" placeholder="Expected going in: what the last statement, dots and presser already told the market (write before 2 PM)" style="${field};margin-bottom:6px">${escHtml(r.expected || '')}</textarea>
                     <textarea id="fr_surprise_${eventId}" class="fedread-field" rows="2" placeholder="Surprise vs presser: anything new versus that (after the release)" style="${field};margin-bottom:6px">${escHtml(r.surprise || '')}</textarea>
                     <div style="display:flex;gap:6px">

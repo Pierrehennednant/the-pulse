@@ -1,4 +1,4 @@
-"""Display-only "expected vs surprise" read for Fed events with no number.
+"""The "expected vs surprise" read for Fed events with no number.
 
 FOMC Meeting Minutes have no Previous, Expected or Actual: the feed shows
 N/A for all three and a number box can only invite a meaningless entry. This
@@ -10,11 +10,12 @@ replaces that box with a short written read, for bias only:
   * surprise  - anything new versus that, written after the release.
   * tag       - bullish / bearish / no_surprise.
 
-Two guarantees, both structural (same shape as utils/previous_override.py):
+Automation and scoring live in utils/fed_auto.py. Two guarantees, both structural (same shape as utils/previous_override.py):
   * The read lives in its own file and in its own display field
     (event['fed_read']). It never touches actual, forecast, previous,
     result, market_impact or evt_score, and the event stays in
-    SCORING_EXCLUSIONS, so no vote, tally or confidence can see it.
+    SCORING_EXCLUSIONS. Only a bullish/bearish surprise tag votes
+    (utils/fed_auto.py); everything else is display only.
   * Pre-commitment: once the release time has passed, an Expected that was
     written before the release can no longer be changed (only cleared with
     the whole read). An Expected first written after the release is kept
@@ -114,7 +115,7 @@ def merge_fed_reads(events, reads, tz):
             continue
         event['fed_read_event'] = True
         read = reads.get(read_key(title, event.get('event_date', '')))
-        if not read:
+        if not read or read.get('cleared_by_hand'):
             continue
         shown = dict(read)
         release_dt = release_datetime(event.get('time_est', ''), event.get('event_date', ''), tz)

@@ -88,7 +88,7 @@ check("expected first written after release is marked", merged[0]["fed_read"]["e
 merged = fr.merge_fed_reads([minutes_row()], {"FOMC Meeting Minutes::2026-12-30": r2}, TZ)
 check("expected written before release is not marked", not merged[0]["fed_read"]["expected_after_release"])
 
-# --- Display only: nothing that scores moves -------------------------------
+# --- Merging moves no scoring field -------------------------------
 before = [minutes_row(), cpi_row()]
 scored = copy.deepcopy(before)
 after = fr.merge_fed_reads(before, {"FOMC Meeting Minutes::2026-12-30": r2}, TZ)

@@ -12,6 +12,7 @@ from utils.error_handler import error_handler
 from pipelines.manual_input import manual_input_pipeline
 from utils.previous_override import merge_previous_overrides
 from utils.fed_read import merge_fed_reads, is_fed_read_event
+from utils import fed_auto
 
 BLOCKLIST_FILE = '/data/ec_blocklist.json'
 
@@ -937,8 +938,17 @@ class EconomicCalendarPipeline:
         count = 0
         flat_map = {'bullish': 1.0, 'bearish': -1.0, 'neutral': 0.0}
         for event in events:
-            # Watch-only events — show in dashboard but do not score
+            # Watch-only events — show in dashboard but do not score.
+            # One exception: a no-number Fed event read as a surprise casts
+            # its own capped, expiring vote (utils/fed_auto.py).
             if event.get('title') in self.SCORING_EXCLUSIONS:
+                vote = fed_auto.vote_for(event, events, datetime.now(self.timezone),
+                                         self.timezone, self.SCORING_EXCLUSIONS)
+                event.pop('fed_vote', None)
+                if vote is not None:
+                    score += vote
+                    count += 1
+                    event['fed_vote'] = vote
                 continue
             # Skip pending and unknown
             if event.get('result') in ['pending', 'unknown', 'speech']:
@@ -1024,10 +1034,52 @@ class EconomicCalendarPipeline:
             pulse_logger.log(f"⚠️ Previous override merge failed: {e}", level="WARNING")
         return events
 
+    def _fed_page_text(self, url):
+        """Article text of an official federalreserve.gov page, or None."""
+        try:
+            resp = fetch_with_retry(url, headers=self.headers, timeout=20)
+            if resp.status_code != 200:
+                pulse_logger.log(f"🏛️ Fed auto: HTTP {resp.status_code} | {url}")
+                return None
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(resp.content, 'html.parser')
+            article = soup.find(id='article') or soup
+            return article.get_text(' ', strip=True) or None
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Fed auto: fetch failed | {url} | {e}", level="WARNING")
+            return None
+
+    def _fed_ask(self, prompt, max_tokens):
+        try:
+            response = anthropic.Anthropic().messages.create(
+                model=fed_auto.MODEL, max_tokens=max_tokens,
+                thinking={"type": "disabled"},
+                messages=[{"role": "user", "content": prompt}])
+            return ''.join(b.text for b in response.content if getattr(b, 'type', '') == 'text').strip() or None
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Fed auto: Haiku call failed | {e}", level="WARNING")
+            return None
+
+    def run_fed_auto(self, events):
+        """Auto baseline / verdict for no-number Fed events. Never raises."""
+        try:
+            from pipelines.probability_calendar import FOMC_DECISION_DATES
+            fed_auto.run(
+                events, datetime.now(self.timezone), self.timezone,
+                get_reads=manual_input_pipeline.get_fed_reads,
+                save_read=manual_input_pipeline.save_fed_read,
+                fetch_text=self._fed_page_text,
+                fetch_presser=lambda d: self._official_chair_text(
+                    {'title': 'FOMC Press Conference', 'event_date': d})[0],
+                ask=self._fed_ask, sep_medians=self.SEP_FFR_MEDIANS,
+                decision_dates=FOMC_DECISION_DATES, log=pulse_logger.log)
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Fed auto failed: {e}", level="WARNING")
+
     def apply_fed_reads(self, events):
-        """Attach display-only expected-vs-surprise reads to no-number Fed
-        events (see utils/fed_read.py). Never raises, and nothing here
-        feeds scoring: the read sits in event['fed_read'] only."""
+        """Attach expected-vs-surprise reads to no-number Fed events (see
+        utils/fed_read.py). Never raises. calculate_score() counts one only
+        when its tag is a bullish/bearish surprise (utils/fed_auto.py)."""
         try:
             events = merge_fed_reads(events, manual_input_pipeline.get_fed_reads(), self.timezone)
         except Exception as e:
@@ -1290,6 +1342,7 @@ class EconomicCalendarPipeline:
 
             events = self.apply_manual_inputs(events)
             events = self.apply_previous_overrides(events)
+            self.run_fed_auto(events)
             events = self.apply_fed_reads(events)
             score = self.calculate_score(events)
             warnings = []
@@ -1299,6 +1352,16 @@ class EconomicCalendarPipeline:
             weak_ec_week = red_folder_days <= 1
             if weak_ec_week:
                 score = round(score * 0.5, 2)
+
+            for e in events:
+                if e.get('fed_read_event') and e.get('fed_read'):
+                    without = [{k: v for k, v in x.items() if k != 'fed_read'} for x in events]
+                    base = self.calculate_score(without)
+                    if weak_ec_week:
+                        base = round(base * 0.5, 2)
+                    pulse_logger.log(
+                        f"🏛️ Fed auto: {'vote=' + str(e['fed_vote']) if 'fed_vote' in e else 'no vote'} | "
+                        f"EC without={base} with={score} | {e.get('title')}")
 
             result_data = {
                 'pillar': 'economic_calendar',

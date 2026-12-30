@@ -14,6 +14,7 @@ from pipelines.manual_input import manual_input_pipeline
 from processors.snapshot_generator import snapshot_generator
 from utils.file_lock import atomic_write_json
 from utils import fed_read as fed_read_util
+from utils import fed_auto
 from utils.logger import pulse_logger
 
 app = Flask(__name__, template_folder='templates')
@@ -486,11 +487,10 @@ def previous_override():
 @app.route('/api/fed_read', methods=['POST'])
 @require_auth
 def fed_read():
-    """Display-only expected-vs-surprise read for a no-number Fed event
-    (FOMC Meeting Minutes). Never touches actual, forecast, previous or any
-    score: the read is stored in /data/fed_reads.json and shown through
-    event['fed_read'] only. See utils/fed_read.py. All fields empty clears
-    the read."""
+    """Hand edit of the expected-vs-surprise read for a no-number Fed event
+    (FOMC Meeting Minutes). Never touches actual, forecast or previous. A tag
+    set here beats the automatic one and, if bullish/bearish, votes (see
+    utils/fed_auto.py). All fields empty clears the read for good."""
     try:
         data = request.get_json() or {}
         event_title = data.get('event_title')
@@ -519,18 +519,24 @@ def fed_read():
         read, lock_err = fed_read_util.apply_update(existing, expected, surprise, tag, now, release_dt)
         if lock_err:
             return jsonify({'error': lock_err}), 409
+        cleared = read is None
+        read = fed_auto.apply_manual(existing, read, now)
         if not manual_input_pipeline.save_fed_read(key, read):
             return jsonify({'error': 'Failed to save'}), 500
 
         reads = manual_input_pipeline.get_fed_reads()
         fed_read_util.merge_fed_reads(ec_cached['data'].get('events', []), reads, tz)
+        before = ec_cached['data'].get('pillar_score')
+        score = economic_calendar_pipeline.calculate_score(ec_cached['data'].get('events', []))
+        if ec_cached['data'].get('weak_ec_week'):
+            score = round(score * 0.5, 2)
+        ec_cached['data']['pillar_score'] = score
         _cache.save('economic_calendar', ec_cached['data'])
-        status = 'cleared' if read is None else 'saved'
-        # pillar_score logged to show the read changed nothing that scores.
+        status = 'cleared' if cleared else 'saved'
         pulse_logger.log(
             f"📝 fed_read {status} | {event_title} | {key_date} | "
-            f"tag={(read or {}).get('tag') or '-'} | "
-            f"pillar_score={ec_cached['data'].get('pillar_score')} (unchanged, display only)"
+            f"tag={(read or {}).get('tag') or '-'} | source={(read or {}).get('tag_source') or '-'} | "
+            f"pillar_score={before} -> {score}"
         )
         try:
             _run_partial_refresh(f"fed_read | {event_title}")
