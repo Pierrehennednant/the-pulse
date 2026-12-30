@@ -20,6 +20,9 @@ class ManualInputPipeline:
         # apart from permanent_file: an entry there means "an actual was
         # entered" and scores; an entry here never scores.
         self.previous_override_file = "/data/previous_overrides.json"
+        # Display-only expected-vs-surprise reads for no-number Fed events
+        # (utils/fed_read.py). Own file: nothing that scores ever reads it.
+        self.fed_read_file = "/data/fed_reads.json"
         self.headers = {'User-Agent': 'Mozilla/5.0'}
         # Engine-side pull state (see _pull_remote). Each Railway service has
         # its own /data volume, so entries saved on the dashboard (web) service
@@ -197,6 +200,44 @@ class ManualInputPipeline:
         except Exception as e:
             error_handler.handle(e, "Previous Override")
             return 0
+
+    def get_fed_reads(self):
+        """Reads younger than 7 days (the same horizon as manual inputs)."""
+        try:
+            with open(self.fed_read_file, 'r') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+        now = datetime.now(self.timezone)
+        fresh = {}
+        for key, read in data.items():
+            try:
+                ts = datetime.fromisoformat(read['updated_at'])
+                if ts.tzinfo is None:
+                    ts = self.timezone.localize(ts)
+                if (now - ts).total_seconds() < 604800:
+                    fresh[key] = read
+            except Exception:
+                continue
+        return fresh
+
+    def save_fed_read(self, key, read):
+        """read=None clears the entry. Returns True on success."""
+        try:
+            reads = self.get_fed_reads()
+            if read is None:
+                reads.pop(key, None)
+            else:
+                reads[key] = read
+            atomic_write_json(self.fed_read_file, reads)
+            pulse_logger.log(f"✓ Fed read {'cleared' if read is None else 'saved'} | {key}"
+                             + ('' if read is None else f" | tag={read.get('tag') or '-'}"))
+            return True
+        except Exception as e:
+            error_handler.handle(e, "Fed Read")
+            return False
 
     def clear_old_inputs(self):
         try:

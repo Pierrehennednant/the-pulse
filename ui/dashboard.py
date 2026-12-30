@@ -13,6 +13,7 @@ from config import DASHBOARD_PASSWORD, SECRET_KEY, TIMEZONE
 from pipelines.manual_input import manual_input_pipeline
 from processors.snapshot_generator import snapshot_generator
 from utils.file_lock import atomic_write_json
+from utils import fed_read as fed_read_util
 from utils.logger import pulse_logger
 
 app = Flask(__name__, template_folder='templates')
@@ -250,6 +251,12 @@ def manual_input():
                          'Action / Priced Action on Federal Funds Rate instead.'
             }), 400
 
+        if fed_read_util.is_fed_read_event(event_title):
+            return jsonify({
+                'error': f'{event_title} has no number to enter — use the '
+                         'expected vs surprise read on its card instead.'
+            }), 400
+
         ok, err = _validate_manual_input(event_title, actual_value)
         if not ok:
             return jsonify({'error': err}), 400
@@ -471,6 +478,64 @@ def previous_override():
             _run_partial_refresh(f"previous_override | {event_title}")
         except Exception as refresh_err:
             pulse_logger.log(f"⚠️ previous_override partial refresh failed: {refresh_err}", level="WARNING")
+        return jsonify({'status': status, 'event': event_title})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/fed_read', methods=['POST'])
+@require_auth
+def fed_read():
+    """Display-only expected-vs-surprise read for a no-number Fed event
+    (FOMC Meeting Minutes). Never touches actual, forecast, previous or any
+    score: the read is stored in /data/fed_reads.json and shown through
+    event['fed_read'] only. See utils/fed_read.py. All fields empty clears
+    the read."""
+    try:
+        data = request.get_json() or {}
+        event_title = data.get('event_title')
+        event_date = data.get('event_date', '')
+        expected = (data.get('expected') or '').strip()
+        surprise = (data.get('surprise') or '').strip()
+        tag = (data.get('tag') or '').strip()
+        if not isinstance(event_title, str) or not fed_read_util.is_fed_read_event(event_title):
+            return jsonify({'error': 'This event does not take an expected vs surprise read.'}), 400
+        ok, err = fed_read_util.validate(expected, surprise, tag)
+        if not ok:
+            return jsonify({'error': err}), 400
+
+        from utils.cache import cache as _cache
+        ec_cached = _cache.load('economic_calendar')
+        match = _find_cached_ec_event(ec_cached, event_title, event_date)
+        if match is None:
+            return jsonify({'error': 'Event not on the current calendar'}), 404
+        key_date = match.get('event_date', '')
+        key = fed_read_util.read_key(event_title, key_date)
+
+        tz = pytz.timezone(TIMEZONE)
+        now = datetime.now(tz)
+        release_dt = fed_read_util.release_datetime(match.get('time_est', ''), key_date, tz)
+        existing = manual_input_pipeline.get_fed_reads().get(key)
+        read, lock_err = fed_read_util.apply_update(existing, expected, surprise, tag, now, release_dt)
+        if lock_err:
+            return jsonify({'error': lock_err}), 409
+        if not manual_input_pipeline.save_fed_read(key, read):
+            return jsonify({'error': 'Failed to save'}), 500
+
+        reads = manual_input_pipeline.get_fed_reads()
+        fed_read_util.merge_fed_reads(ec_cached['data'].get('events', []), reads, tz)
+        _cache.save('economic_calendar', ec_cached['data'])
+        status = 'cleared' if read is None else 'saved'
+        # pillar_score logged to show the read changed nothing that scores.
+        pulse_logger.log(
+            f"📝 fed_read {status} | {event_title} | {key_date} | "
+            f"tag={(read or {}).get('tag') or '-'} | "
+            f"pillar_score={ec_cached['data'].get('pillar_score')} (unchanged, display only)"
+        )
+        try:
+            _run_partial_refresh(f"fed_read | {event_title}")
+        except Exception as refresh_err:
+            pulse_logger.log(f"⚠️ fed_read partial refresh failed: {refresh_err}", level="WARNING")
         return jsonify({'status': status, 'event': event_title})
     except Exception as e:
         return jsonify({'error': str(e)}), 500

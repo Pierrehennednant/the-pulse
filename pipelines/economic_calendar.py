@@ -11,6 +11,7 @@ from utils.logger import pulse_logger
 from utils.error_handler import error_handler
 from pipelines.manual_input import manual_input_pipeline
 from utils.previous_override import merge_previous_overrides
+from utils.fed_read import merge_fed_reads, is_fed_read_event
 
 BLOCKLIST_FILE = '/data/ec_blocklist.json'
 
@@ -1023,6 +1024,16 @@ class EconomicCalendarPipeline:
             pulse_logger.log(f"⚠️ Previous override merge failed: {e}", level="WARNING")
         return events
 
+    def apply_fed_reads(self, events):
+        """Attach display-only expected-vs-surprise reads to no-number Fed
+        events (see utils/fed_read.py). Never raises, and nothing here
+        feeds scoring: the read sits in event['fed_read'] only."""
+        try:
+            events = merge_fed_reads(events, manual_input_pipeline.get_fed_reads(), self.timezone)
+        except Exception as e:
+            pulse_logger.log(f"⚠️ Fed read merge failed: {e}", level="WARNING")
+        return events
+
     def _log_previous_changes(self, events):
         """Log every change in the feed's Previous between refreshes, so a
         revision's arrival time (or the feed lagging it) is on record."""
@@ -1048,6 +1059,11 @@ class EconomicCalendarPipeline:
                 # sitting in /data/permanent_manual_inputs.json from before
                 # this event was excluded. Stays pinned to fetch()'s fixed
                 # informational state.
+                continue
+            if is_fed_read_event(title):
+                # No-number Fed event (utils/fed_read.py): takes a written,
+                # display-only read, never an actual. A stray numeric entry
+                # from before this change is ignored, so the card can't show it.
                 continue
             key = manual_input_pipeline.make_key(title, event.get('event_date', ''))
             # Lookup order: 1) exact compound key, 2) bare title legacy fallback.
@@ -1274,6 +1290,7 @@ class EconomicCalendarPipeline:
 
             events = self.apply_manual_inputs(events)
             events = self.apply_previous_overrides(events)
+            events = self.apply_fed_reads(events)
             score = self.calculate_score(events)
             warnings = []
 
