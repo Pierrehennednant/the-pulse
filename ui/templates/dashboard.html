@@ -724,7 +724,7 @@
             const eventId = e.title.replace(/[^a-zA-Z0-9]/g, '_');
             // No-number Fed event (FOMC Meeting Minutes, see utils/fed_read.py):
             // the Previous / Expected / Actual rows and the number box give way
-            // to a written expected-vs-surprise read. Display only, never scored.
+            // to a written expected-vs-surprise read. Scored only on a bullish/bearish surprise (fed_vote).
             const isFedRead = !!e.fed_read_event;
             const canEditPrev = !isSpeech && e.title !== 'FOMC Statement' && !isFedRead;
 
@@ -732,7 +732,7 @@
                 ${(canEditPrev || isPending || isSpeech) ? `<span style="position:absolute;top:14px;right:14px;display:flex;align-items:center;gap:10px">${canEditPrev ? `<button onclick="editPrevious('${e.title}', '${e.event_date || ''}')" style="background:none;border:none;color:#4a5a70;font-size:11px;cursor:pointer;padding:0" title="Correct a revised Previous (display only — never changes the score)">edit</button>` : ''}${(isPending || isSpeech) ? `<button onclick="deleteEcEvent('${e.title}', this)" style="background:none;border:none;color:#4a5a70;font-size:12px;cursor:pointer;padding:0" title="Remove from today's calendar">✕</button>` : ''}</span>` : ''}
                 <div class="flag-title" style="padding-right:64px">${e.title}${ecCategory(e.title) ? `<span class="ec-cat">${ecCategory(e.title)}</span>` : ''}</div>
                 <div class="flag-meta">
-                    <span class="flag-status ${statusClass}">${isFedRead ? 'Not scored' : scoreLabel}</span>
+                    <span class="flag-status ${isFedRead ? (e.fed_vote ? (e.fed_vote > 0 ? 'status-resolved' : 'status-developing') : 'status-awaiting') : statusClass}">${isFedRead ? (e.fed_vote ? 'Scored' : 'Not scored') : scoreLabel}</span>
                     <span class="flag-source">${e.time_est}</span>
 
                 </div>
