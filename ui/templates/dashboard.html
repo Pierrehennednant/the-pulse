@@ -615,24 +615,37 @@
         const a = r.auto;
         const released = new Date() >= new Date((e.event_date || '') + 'T14:00:00-05:00');
         const source = r.tag_source === 'manual' ? 'set by you' : r.tag_source === 'auto' ? 'auto' : '';
+        const verdict = r.tag === 'bearish' ? '🔴 Bearish surprise' :
+            r.tag === 'bullish' ? '🟢 Bullish surprise' :
+            r.tag === 'no_surprise' ? '🟡 No surprise' : '';
+        const voteLine = e.fed_vote ?
+            `Scored in the Pulse · EC vote ${e.fed_vote}` :
+            (r.tag ? 'Not scored — nothing new' : '');
+        const label = 'font-size:10px;color:#7a8fa8;text-transform:uppercase;letter-spacing:0.6px;margin-bottom:3px';
         const autoBlock = a ? `
-                <div style="margin-top:6px;font-size:13px;line-height:1.5;color:#e0e6f0">${escHtml(a.takeaway)}</div>
-                ${a.quote ? `<div style="font-size:11px;color:#7a8fa8;margin:4px 0;font-style:italic">"${escHtml(a.quote)}"</div>` : ''}`
-            : (released && !r.tag ? '<div style="margin-top:6px;font-size:12px;color:#f39c12">⏳ Pending: waiting on the official minutes text</div>' : '');
+                <div style="margin-top:8px">
+                    ${verdict ? `<div style="font-size:15px;font-weight:700" class="${tagCls}">${verdict}</div>` : ''}
+                    ${voteLine ? `<div style="font-size:11px;color:#7a8fa8;margin:2px 0 10px">${voteLine}${source ? ' · read ' + source : ''}</div>` : ''}
+                    <div style="${label}">What to take from it</div>
+                    <div style="font-size:13px;line-height:1.55;color:#e0e6f0">${escHtml(a.takeaway)}</div>
+                    ${a.quote ? `<div style="margin-top:10px"><div style="${label}">What they actually said</div>
+                    <div style="font-size:12px;line-height:1.5;color:#7a8fa8;font-style:italic">"${escHtml(a.quote)}"</div></div>` : ''}
+                </div>`
+            : (released && !r.tag ? '<div style="margin-top:8px;font-size:12px;color:#f39c12">⏳ Pending: waiting on the official minutes text</div>' : '');
         const field = 'width:100%;box-sizing:border-box;background:#0a0e1a;border:1px solid #2a4a7a;border-radius:6px;padding:6px 10px;color:#e0e6f0;font-size:12px;outline:none;font-family:inherit;resize:vertical';
-        const opt = (v, label) => `<option value="${v}"${(r.tag || '') === v ? ' selected' : ''}>${label}</option>`;
+        const opt = (v, label2) => `<option value="${v}"${(r.tag || '') === v ? ' selected' : ''}>${label2}</option>`;
         return `${autoBlock}
-                ${hasRead ? `
-                <div style="margin-top:6px;font-size:12px;line-height:1.45">
-                    <div style="color:#7a8fa8">Expected going in${expectedNote}</div>
-                    <div style="color:#e0e6f0;margin-bottom:6px;white-space:pre-wrap">${r.expected ? escHtml(r.expected) : '—'}</div>
-                    <div style="color:#7a8fa8">Your note</div>
-                    <div style="color:#e0e6f0;margin-bottom:6px;white-space:pre-wrap">${r.surprise ? escHtml(r.surprise) : '—'}</div>
-                </div>
-                <div class="data-row"><span class="data-label">Read</span><span class="data-value ${tagCls}">${tagText[r.tag] || 'Not tagged yet'}${source ? ' · ' + source : ''}</span></div>
-                <div class="data-row"><span class="data-label">EC vote</span><span class="data-value">${e.fed_vote !== undefined ? e.fed_vote : 'none'}</span></div>` : ''}
-                <div style="margin-top:10px;padding-top:10px;border-top:1px solid #1e2d4a">
-                    <div style="font-size:11px;color:#4a9eff;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px">📝 Override · only a bullish/bearish surprise is scored</div>
+                ${r.expected ? `
+                <div style="margin-top:12px;padding-top:10px;border-top:1px solid #1e2d4a">
+                    <div style="${label}">Expected going in${expectedNote}</div>
+                    <div style="font-size:12px;line-height:1.5;color:#a8b8cc;white-space:pre-wrap">${escHtml(r.expected)}</div>
+                    ${r.surprise ? `<div style="margin-top:8px"><div style="${label}">Your note</div>
+                    <div style="font-size:12px;line-height:1.5;color:#a8b8cc;white-space:pre-wrap">${escHtml(r.surprise)}</div></div>` : ''}
+                </div>` : ''}
+                <details style="margin-top:12px">
+                    <summary style="font-size:11px;color:#4a9eff;cursor:pointer">Override this read</summary>
+                    <div style="margin-top:8px">
+                    <div style="font-size:11px;color:#7a8fa8;margin-bottom:6px">Only if the automatic read is wrong. Your call replaces it.</div>
                     <textarea id="fr_expected_${eventId}" class="fedread-field" rows="2" placeholder="Expected going in: what the last statement, dots and presser already told the market (write before 2 PM)" style="${field};margin-bottom:6px">${escHtml(r.expected || '')}</textarea>
                     <textarea id="fr_surprise_${eventId}" class="fedread-field" rows="2" placeholder="Surprise vs presser: anything new versus that (after the release)" style="${field};margin-bottom:6px">${escHtml(r.surprise || '')}</textarea>
                     <div style="display:flex;gap:6px">
@@ -644,7 +657,8 @@
                         ${hasRead ? `<button data-title="${escHtml(e.title)}" data-date="${escHtml(e.event_date || '')}" onclick="saveFedRead('${eventId}', this, true)"
                             style="background:#1a0a0a;color:#e74c3c;border:1px solid #3a1a1a;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer">Clear</button>` : ''}
                     </div>
-                </div>`;
+                    </div>
+                </details>`;
     }
 
     async function saveFedRead(eventId, btn, clearing) {
