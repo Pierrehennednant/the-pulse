@@ -936,6 +936,7 @@ class EconomicCalendarPipeline:
             return 0.0
         score = 0.0
         count = 0
+        fed_total = 0.0
         flat_map = {'bullish': 1.0, 'bearish': -1.0, 'neutral': 0.0}
         for event in events:
             # Watch-only events — show in dashboard but do not score.
@@ -946,8 +947,9 @@ class EconomicCalendarPipeline:
                                          self.timezone, self.SCORING_EXCLUSIONS)
                 event.pop('fed_vote', None)
                 if vote is not None:
-                    score += vote
-                    count += 1
+                    # Added on top of the average, not into it: averaged in,
+                    # a small bearish vote would make a bearish week milder.
+                    fed_total += vote
                     event['fed_vote'] = vote
                 continue
             # Skip pending and unknown
@@ -1017,7 +1019,7 @@ class EconomicCalendarPipeline:
                         f"⚠️ Invalid dots_signal value for '{event.get('title')}': {dots!r}",
                         level="WARNING"
                     )
-        return round(score / max(count, 1), 2) if count > 0 else 0.0
+        return round(max(-1.0, min(1.0, score / max(count, 1) + fed_total)), 2)
 
     def apply_previous_overrides(self, events):
         """Attach display-only Previous corrections (see
