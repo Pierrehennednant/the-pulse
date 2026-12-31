@@ -888,6 +888,41 @@ class ProbabilityCalendar:
                              f"{interval}: {e}", level="WARNING")
             return []
 
+    def _fetch_bars_cnbc(self, start, end):
+        """[(timestamp_et, open, high, low, close)] 1-minute NQ futures
+        bars from CNBC's chart data (@ND.1, front month) — the non-Yahoo
+        travel fallback. Both Yahoo feeds share one provider, so one
+        Yahoo outage blinds both (2026-12-30: NQ=F and MNQ=F 5m bars
+        empty all day). CNBC is keyless and independent; verified
+        2026-12-30 returning tonight's 1-minute bars. [] on failure."""
+        try:
+            fmt = "%Y%m%d%H%M%S"
+            url = ("https://ts-api.cnbc.com/harmony/app/bars/@ND.1/1M/"
+                   + start.strftime(fmt) + "/" + end.strftime(fmt)
+                   + "/adjusted/EST5EDT.json")
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            bars = []
+            for b in (payload.get("barData") or {}).get("priceBars") or []:
+                vals = tuple(float(b[k]) for k in
+                             ("open", "high", "low", "close"))
+                if any(v != v for v in vals):  # NaN guard
+                    continue
+                ts = ET.localize(datetime.strptime(
+                    str(b["tradeTime"]), fmt))
+                bars.append((ts, *vals))
+            if bars:
+                pulse_logger.log(
+                    f"Calendar: CNBC travel fallback returned "
+                    f"{len(bars)} 1m bars", level="WARNING")
+            return bars
+        except Exception as e:
+            pulse_logger.log(f"Calendar: CNBC bars fetch failed: {e}",
+                             level="WARNING")
+            return []
+
     def _travel_bars(self, fetch, label):
         """5-minute bars for the travel window from one feed: NQ=F, or
         MNQ=F when NQ=F returns nothing. Logs when a symbol comes back
@@ -970,10 +1005,14 @@ class ProbabilityCalendar:
             # and tonight's) are cut from the same bars.
             bars_a = self._travel_bars(self._fetch_bars, "yfinance")
             bars_b = self._travel_bars(self._fetch_bars_chart, "chart")
-            facts["travel_feed_down"] = not bars_a and not bars_b
+            # Both Yahoo feeds dark: CNBC 1-minute bars, same ruler.
+            bars_c = (self._fetch_bars_cnbc(win_start, now)
+                      if not bars_a and not bars_b else [])
+            facts["travel_feed_down"] = not bars_a and not bars_b and not bars_c
             comp_a = _travel_from_bars(_window(bars_a), prior_close)
             comp_b = _travel_from_bars(_window(bars_b), prior_close)
-            comps = [c for c in (comp_a, comp_b) if c]
+            comp_c = _travel_from_bars(_window(bars_c), prior_close)
+            comps = [c for c in (comp_a, comp_b, comp_c) if c]
             # After 09:30 the window is closed: keep what was measured,
             # and if both feeds go dark later, the kept read still decides.
             if now >= ET.localize(datetime.combine(today, time(9, 30))):
@@ -1021,6 +1060,7 @@ class ProbabilityCalendar:
                 tcomps = [c for c in (
                     _travel_from_bars(_twindow(bars_a), prior_close),
                     _travel_from_bars(_twindow(bars_b), prior_close),
+                    _travel_from_bars(_twindow(bars_c), prior_close),
                 ) if c]
                 tonight, _treads, _tcontested = _combine_travel(tcomps)
                 facts["tonight_travel_pct"] = tonight
