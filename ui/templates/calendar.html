@@ -175,7 +175,8 @@
     // is live (18:00 → 09:30 ET) the status reads "Travel so far —
     // locks 9:30 AM"; after the 09:30 freeze it reads "LOCKED —
     // DON'T LOOK" at/over the line, else "CLEAR — x.xx%". No reading
-    // yet shows a neutral dash, never a fake number; a failed poll
+    // yet shows a neutral dash, never a fake number ("Price feed down"
+    // when Yahoo returned no bars at all); a failed poll
     // leaves the last reading on screen. Fully self-contained: a
     // meter error can never break the calendar.
     (function () {
@@ -202,7 +203,7 @@
             if (pct >= 1.0) return '#f5c542';
             return '#2ecc71';
         }
-        function render(pct) {
+        function render(pct, feedDown) {
             var meter = document.querySelector('.travel-meter');
             if (!meter) return;
             var val = meter.querySelector('.tm-value');
@@ -213,7 +214,9 @@
                 val.textContent = '—';
                 val.style.color = '#d6e4f0';
                 fill.style.width = '0%';
-                status.textContent = 'No reading yet';
+                status.textContent = feedDown
+                    ? 'Price feed down \u2014 check your chart'
+                    : 'No reading yet';
                 status.style.color = '#b0c4d8';
                 return;
             }
@@ -240,7 +243,8 @@
             }).then(function (cal) {
                 if (!cal) return;
                 render(typeof cal.tonight_travel_pct === 'number'
-                    ? cal.tonight_travel_pct : null);
+                    ? cal.tonight_travel_pct : null,
+                    cal.travel_feed_down === true);
             }).catch(function () { /* keep the last reading */ });
         }
         try {
