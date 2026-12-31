@@ -628,8 +628,9 @@
                     ${voteLine ? `<div style="font-size:11px;color:#7a8fa8;margin:2px 0 10px">${voteLine}${source ? ' · read ' + source : ''}</div>` : ''}
                     <div style="${label}">What to take from it</div>
                     <div style="font-size:13px;line-height:1.55;color:#e0e6f0">${escHtml(a.takeaway)}</div>
-                    ${a.quote ? `<div style="margin-top:10px"><div style="${label}">What they actually said</div>
-                    <div style="font-size:12px;line-height:1.5;color:#7a8fa8;font-style:italic">"${escHtml(a.quote)}"</div></div>` : ''}
+                    ${(a.said_plain || a.quote) ? `<div style="margin-top:10px"><div style="${label}">What they actually said</div>
+                    ${a.said_plain ? `<div style="font-size:13px;line-height:1.55;color:#e0e6f0">${escHtml(a.said_plain)}</div>` : ''}
+                    ${a.quote ? `<div style="font-size:11px;line-height:1.5;color:#7a8fa8;font-style:italic;margin-top:4px">"${escHtml(a.quote)}"</div>` : ''}</div>` : ''}
                 </div>`
             : (released && !r.tag ? '<div style="margin-top:8px;font-size:12px;color:#f39c12">⏳ Pending: waiting on the official minutes text</div>' : '');
         const field = 'width:100%;box-sizing:border-box;background:#0a0e1a;border:1px solid #2a4a7a;border-radius:6px;padding:6px 10px;color:#e0e6f0;font-size:12px;outline:none;font-family:inherit;resize:vertical';

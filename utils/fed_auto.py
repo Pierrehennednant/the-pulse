@@ -79,7 +79,8 @@ def parse_verdict(raw, official_text):
     if not plan or not takeaway:
         return None
     verdict = {'verdict': 'no_surprise', 'direction': 'none', 'confidence': 0.5,
-               'takeaway': takeaway, 'plan': plan, 'quote': '', 'discarded': ''}
+               'takeaway': takeaway, 'plan': plan, 'quote': '',
+               'said_plain': plain_words(out.get('said_plain')), 'discarded': ''}
     quote = str(out.get('quote') or '')
     if out['verdict'] == 'no_surprise':
         verdict['quote'] = quote if quote_is_verbatim(quote, official_text) else ''
@@ -178,9 +179,13 @@ def verdict_prompt(expected, statement, sep, presser, minutes):
         '{"verdict": "no_surprise" or "market_moving", "direction": "bullish", "bearish" or '
         '"none" (for stocks), "confidence": 0.5 to 1.0, '
         '"plan": "one plain sentence: the plan the Fed is on now", '
-        '"takeaway": "1-2 plain sentences for a beginner. If no surprise, start with No '
-        "surprise, restate the current plan and what it means for bias. If a surprise, start "
-        'with Surprise, bullish or Surprise, bearish, and name what changed", '
+        '"takeaway": "2-3 VERY simple short sentences, like explaining to a beginner. '
+        "Keep the key words: the plan, inflation is the worry, bullish or bearish. Example "
+        "shape: The plan is unchanged. Inflation is still the worry. What is new is some of "
+        "them want to hike faster. If no surprise, say the plan is unchanged and restate it. "
+        'No long sentences, no jargon", '
+        '"said_plain": "one VERY simple sentence saying in plain words what the quote below '
+        'means, like explaining to a beginner", '
         '"quote": "one sentence copied exactly from the minutes, 40 words max"}\n'
         "Say bullish or bearish, never hawkish or dovish.\n\n"
         f"ALREADY EXPECTED: {expected}\nSEP federal funds medians by year: {sep}\n\n"
