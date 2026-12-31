@@ -98,6 +98,13 @@ DATA SOURCES (all already used by this codebase)
     travel-so-far against today's completed close, both feeds,
     averaged. Travel only — the guardrail above applies to the gauge
     exactly as it does to the ratings.
+    Both feeds are Yahoo, so one Yahoo outage can blind both
+    (2026-12-30: NQ=F 5m came back empty on both from ~09:24 ET while
+    daily bars and VIX kept working). Each feed falls back to MNQ=F
+    when NQ=F returns nothing; once 09:30 passes, the day's measured
+    travel is kept (TRAVEL_KEPT_FILE) so a later outage can't erase
+    the lock; and when both feeds return nothing the day's reason and
+    the meter say the feed is down instead of reading as a quiet night.
   * Pulse strength: processors.snapshot_generator latest snapshot — only the
     confidence number is compared against the 55% gate, internally.
   * Earnings markers: data/earnings_markers.json — top-weight Nasdaq-100
@@ -134,6 +141,19 @@ CACHE_TTL_S = 240  # same cadence as pipelines/market_structure.py
 # Frozen record of past days' blocks (date ISO -> the day block exactly as
 # it rendered while the day was live). A past day's rating never changes.
 HISTORY_FILE = "/data/probability_calendar_history.json"
+
+# Today's overnight travel once its window has closed (09:30 ET): the
+# per-feed reads, keyed by date. The 18:00 -> 09:30 window can't change
+# after 09:30, so a Yahoo outage later in the day must not erase the
+# measured number and lift the lock (2026-12-30: NQ=F 5m bars went empty
+# at ~09:24 ET and stayed empty; every later compute rewrote today's
+# block with no travel fact).
+TRAVEL_KEPT_FILE = "/data/probability_calendar_travel.json"
+
+# The travel feeds' symbols, in order. MNQ=F (Micro E-mini Nasdaq-100)
+# tracks the same index at the same quoted price, so its % range is the
+# same ruler; it is read only when NQ=F returns no bars at all.
+TRAVEL_SYMBOLS = ("NQ=F", "MNQ=F")
 
 EARNINGS_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -868,6 +888,44 @@ class ProbabilityCalendar:
                              f"{interval}: {e}", level="WARNING")
             return []
 
+    def _travel_bars(self, fetch, label):
+        """5-minute bars for the travel window from one feed: NQ=F, or
+        MNQ=F when NQ=F returns nothing. Logs when a symbol comes back
+        empty so an outage is visible in the logs (the chart feed used
+        to fail silently: Yahoo answers 200 with no timestamps)."""
+        for sym in TRAVEL_SYMBOLS:
+            bars = fetch(sym, "5d", "5m")
+            if bars:
+                if sym != TRAVEL_SYMBOLS[0]:
+                    pulse_logger.log(f"Calendar: {label} travel feed using "
+                                     f"{sym} ({TRAVEL_SYMBOLS[0]} returned "
+                                     f"no 5m bars)", level="WARNING")
+                return bars
+            pulse_logger.log(f"Calendar: {label} travel feed returned 0 "
+                             f"5m bars for {sym}", level="WARNING")
+        return []
+
+    def _load_kept_travel(self, today):
+        try:
+            with open(TRAVEL_KEPT_FILE) as f:
+                data = json.load(f)
+            if data.get("date") == today.isoformat():
+                comps = data.get("comps") or []
+                return [c for c in comps if isinstance(c, dict)]
+        except Exception:
+            pass
+        return []
+
+    def _save_kept_travel(self, today, comps):
+        try:
+            if self._load_kept_travel(today) == comps:
+                return
+            atomic_write_json(TRAVEL_KEPT_FILE,
+                              {"date": today.isoformat(), "comps": comps})
+        except Exception as e:
+            pulse_logger.log(f"Calendar: kept-travel write failed: {e}",
+                             level="WARNING")
+
     def _market_facts(self, today, now):
         """Recorded market facts: prior-session range percentiles, today's
         overnight travel (range + path detail), Monday's weekend gap."""
@@ -877,7 +935,7 @@ class ProbabilityCalendar:
                  "travel_low_pct": None, "travel_net_pct": None,
                  "travel_low_first": None, "weekend_gap_pct": None,
                  "travel_sources": None, "travel_contested": False,
-                 "tonight_travel_pct": None}
+                 "tonight_travel_pct": None, "travel_feed_down": False}
 
         # NQ daily bars → completed sessions and range percentiles.
         nq_daily = self._fetch_bars("NQ=F", "2y", "1d")
@@ -908,12 +966,25 @@ class ProbabilityCalendar:
             def _window(bars):
                 return [b for b in bars if win_start <= b[0] <= win_end]
 
-            comp_a = _travel_from_bars(
-                _window(self._fetch_bars("NQ=F", "5d", "5m")), prior_close)
-            comp_b = _travel_from_bars(
-                _window(self._fetch_bars_chart("NQ=F", "5d", "5m")),
-                prior_close)
+            # One fetch per feed per compute; both windows (this morning's
+            # and tonight's) are cut from the same bars.
+            bars_a = self._travel_bars(self._fetch_bars, "yfinance")
+            bars_b = self._travel_bars(self._fetch_bars_chart, "chart")
+            facts["travel_feed_down"] = not bars_a and not bars_b
+            comp_a = _travel_from_bars(_window(bars_a), prior_close)
+            comp_b = _travel_from_bars(_window(bars_b), prior_close)
             comps = [c for c in (comp_a, comp_b) if c]
+            # After 09:30 the window is closed: keep what was measured,
+            # and if both feeds go dark later, the kept read still decides.
+            if now >= ET.localize(datetime.combine(today, time(9, 30))):
+                if comps:
+                    self._save_kept_travel(today, comps)
+                else:
+                    comps = self._load_kept_travel(today)
+                    if comps:
+                        pulse_logger.log("Calendar: travel feeds empty — "
+                                         "using today's kept 09:30 read",
+                                         level="WARNING")
             if comps:
                 avg, reads, contested = _combine_travel(comps)
                 facts["travel_pct"] = avg
@@ -948,12 +1019,8 @@ class ProbabilityCalendar:
                     return [b for b in bars if t_start <= b[0] <= now]
 
                 tcomps = [c for c in (
-                    _travel_from_bars(
-                        _twindow(self._fetch_bars("NQ=F", "5d", "5m")),
-                        prior_close),
-                    _travel_from_bars(
-                        _twindow(self._fetch_bars_chart("NQ=F", "5d", "5m")),
-                        prior_close),
+                    _travel_from_bars(_twindow(bars_a), prior_close),
+                    _travel_from_bars(_twindow(bars_b), prior_close),
                 ) if c]
                 tonight, _treads, _tcontested = _combine_travel(tcomps)
                 facts["tonight_travel_pct"] = tonight
@@ -1057,6 +1124,8 @@ class ProbabilityCalendar:
                 "summer_banner": _summer_banner(week_dates),
                 "today_travel_pct": _travel,
                 "tonight_travel_pct": _tonight,
+                "travel_feed_down": bool(facts.get("travel_feed_down"))
+                if facts else False,
                 "weeks": weeks}
 
     def _week_red_days(self, monday, events):
@@ -1338,6 +1407,12 @@ class ProbabilityCalendar:
                                   f"no travel lock."
                                   + (f" {story}" if story else "")
                                   + _travel_check_note(facts)))
+            elif facts.get("travel_feed_down"):
+                scored.append((0, "Overnight travel couldn't be measured: "
+                                  "the price feed returned no bars, so "
+                                  "the travel lock can't fire on its own. "
+                                  "Check the overnight range on your "
+                                  "chart against the 2% line."))
             gap = facts.get("weekend_gap_pct")
             if d.weekday() == 0 and gap is not None and abs(gap) >= 0.5:
                 scored.append((-1, f"The weekend left a gap of {gap:+.1f}%, "

@@ -1244,7 +1244,8 @@
     // "Travel so far — locks 9:30 AM"; once the number freezes at
     // 09:30, "LOCKED — DON'T LOOK" at/over the line, else
     // "CLEAR — x.xx%". No reading yet — session not started or feeds
-    // silent — shows a neutral dash, never a fake number. A failed
+    // silent — shows a neutral dash, never a fake number ("Price feed
+    // down" when Yahoo returned no bars at all). A failed
     // poll leaves the last reading on screen.
     const TRAVEL_METER_SCALE_PCT = 2.5;
 
@@ -1263,7 +1264,7 @@
         return mins >= 18 * 60 || mins < 9 * 60 + 30;
     }
 
-    function _travelMeterRender(pct) {
+    function _travelMeterRender(pct, feedDown) {
         document.querySelectorAll('.travel-meter').forEach(meter => {
             const val = meter.querySelector('.tm-value');
             const fill = meter.querySelector('.tm-fill');
@@ -1273,7 +1274,9 @@
                 val.textContent = '—';
                 val.style.color = '#d6e4f0';
                 fill.style.width = '0%';
-                status.textContent = 'No reading yet';
+                status.textContent = feedDown
+                    ? 'Price feed down \u2014 check your chart'
+                    : 'No reading yet';
                 status.style.color = '#b0c4d8';
                 return;
             }
@@ -1296,14 +1299,15 @@
     }
 
     async function travelMeterCheck() {
-        let pct = null;
+        let pct = null, feedDown = false;
         try {
             const resp = await fetch('/api/calendar');
             if (!resp.ok) return;
             const cal = await resp.json();
             pct = (cal && typeof cal.tonight_travel_pct === 'number') ? cal.tonight_travel_pct : null;
+            feedDown = !!(cal && cal.travel_feed_down === true);
         } catch (e) { return; }
-        _travelMeterRender(pct);
+        _travelMeterRender(pct, feedDown);
     }
 
     function travelMeterInit() {
